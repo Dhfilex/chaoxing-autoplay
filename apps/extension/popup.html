@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>网课自动播放</title>
+<style>
+  :root {
+    --bg: #1b1d21;
+    --panel: #24262b;
+    --line: #35383f;
+    --text: #e8eaed;
+    --dim: #9aa0a6;
+    --ok: #34c759;
+    --warn: #ff9f0a;
+    --err: #ff453a;
+    --accent: #4c8dff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    width: 320px;
+    margin: 0;
+    padding: 14px;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  h1 {
+    font-size: 14px;
+    margin: 0 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--dim); flex: none;
+  }
+  .dot.run { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+  .dot.blocked { background: var(--warn); }
+  .dot.err { background: var(--err); }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px;
+    margin-bottom: 10px;
+  }
+  .row {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 3px 0;
+  }
+  .row .k { color: var(--dim); flex: none; }
+  .row .v {
+    text-align: right;
+    word-break: break-all;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .btns { display: flex; gap: 8px; }
+  button {
+    flex: 1;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #2c2f35;
+    color: var(--text);
+    font-size: 13px;
+    cursor: pointer;
+  }
+  button:hover { background: #34383f; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { filter: brightness(1.1); }
+  button:disabled { opacity: .45; cursor: default; }
+
+  label.field {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 0;
+  }
+  input[type="number"] {
+    width: 72px;
+    padding: 5px 7px;
+    background: #1b1d21;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    color: var(--text);
+    font-size: 13px;
+  }
+  .hint {
+    color: var(--dim);
+    font-size: 11.5px;
+    line-height: 1.5;
+    margin-top: 6px;
+  }
+  .hint code {
+    background: #2c2f35;
+    padding: 1px 4px;
+    border-radius: 3px;
+    font-size: 11px;
+  }
+  .warn {
+    color: var(--warn);
+    font-size: 11.5px;
+    margin-top: 6px;
+  }
+  .log {
+    max-height: 132px;
+    overflow: auto;
+    font: 11px/1.5 Consolas, "Cascadia Mono", monospace;
+    color: var(--dim);
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .muted { color: var(--dim); }
+</style>
+</head>
+<body>
+
+<h1><span class="dot" id="dot"></span>网课自动播放</h1>
+
+<div class="card">
+  <div class="row"><span class="k">状态</span><span class="v" id="state">未连接</span></div>
+  <div class="row"><span class="k">当前倍速</span><span class="v" id="rate">—</span></div>
+  <div class="row"><span class="k">正在播放</span><span class="v" id="lesson">—</span></div>
+</div>
+
+<div class="card">
+  <div class="btns">
+    <button class="primary" id="start">开启自动播放</button>
+    <button id="stop">关闭</button>
+  </div>
+  <div class="hint">
+    开关只有一个,状态会被记住:<b>开启后持续运行</b>(切集、刷新、翻页都保持),
+    <b>关闭后保持关闭</b>,直到你再次手动开启。
+  </div>
+</div>
+
+<div class="card">
+  <label class="field">
+    <span>倍速上限</span>
+    <input type="number" id="ceiling" min="1" max="2" step="0.25" value="2">
+  </label>
+  <div class="hint">
+    超星实测上限为 <code>2</code>。内核只会从播放器真实支持的档位里取值
+    (<code>0.5 / 1 / 1.25 / 1.5 / 2</code>),不会写入超范围的数值 ——
+    因为 video.js 对超范围值会静默回落到 1x。
+  </div>
+  <div class="warn">
+    请保持本页所在窗口在前台。切到别的窗口时,部分课程会被站点自动暂停。
+  </div>
+</div>
+
+<div class="card">
+  <div class="row"><span class="k">最近日志</span><span class="v"><button id="clear" style="flex:none;padding:3px 8px;font-size:11px">清空</button></span></div>
+  <div class="log" id="log">(暂无日志)</div>
+</div>
+
+<script>
+/* popup 只负责"显示状态 + 下发指令",不承载任何业务逻辑。
+ * 业务全部在 content script 与 packages/core 里,这样界面可以随时替换。 */
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+
+  function renderState(s) {
+    const dot = $('dot');
+    dot.className = 'dot';
+    const state = (s && s.state) || '未连接';
+    if (state === 'PLAYING' || state === 'RESOLVING' || state === 'PREPARING') dot.className = 'dot run';
+    else if (state === 'BLOCKED' || state === 'RECOVERING') dot.className = 'dot blocked';
+    else if (state === 'completed') dot.className = 'dot';
+    $('state').textContent = state;
+    if (s && s.rate != null) $('rate').textContent = s.rate + 'x';
+    if (s && s.lesson) $('lesson').textContent = s.lesson;
+    if (s && s.reason) appendLog('原因: ' + s.reason);
+  }
+
+  function appendLog(line) {
+    const box = $('log');
+    if (box.textContent === '(暂无日志)') box.textContent = '';
+    const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    box.textContent += '[' + t + '] ' + line + '\n';
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function send(msg) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(msg, (resp) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+          } else {
+            resolve(resp || { ok: false, error: 'empty-response' });
+          }
+        });
+      } catch (e) {
+        resolve({ ok: false, error: String(e && e.message || e) });
+      }
+    });
+  }
+
+  function refresh() {
+    send({ type: 'GET_STATUS' }).then((resp) => {
+      if (!resp || !resp.ok) {
+        appendLog('无法读取状态:' + ((resp && resp.error) || '未知'));
+        return;
+      }
+      const tabs = resp.tabs || [];
+      if (!tabs.length) {
+        renderState({ state: '未连接' });
+        return;
+      }
+      // 取最近上报的那个标签页
+      const latest = tabs.sort((a, b) => (b.status && b.status.at || 0) - (a.status && a.status.at || 0))[0];
+      renderState(latest.status);
+    });
+  }
+
+  $('start').addEventListener('click', () => {
+    send({ type: 'START' }).then((r) => {
+      appendLog(r.ok ? '已发送:开始' : '开始失败:' + r.error);
+      setTimeout(refresh, 300);
+    });
+  });
+
+  $('stop').addEventListener('click', () => {
+    send({ type: 'STOP' }).then((r) => {
+      appendLog(r.ok ? '已发送:停止' : '停止失败:' + r.error);
+      setTimeout(refresh, 300);
+    });
+  });
+
+  $('ceiling').addEventListener('change', (e) => {
+    let v = Number(e.target.value);
+    if (!Number.isFinite(v)) v = 2;
+    v = Math.min(2, Math.max(1, v));
+    e.target.value = String(v);
+    chrome.storage.local.set({ rateCeiling: v }, () => appendLog('倍速上限设为 ' + v + 'x'));
+  });
+
+  $('clear').addEventListener('click', () => { $('log').textContent = '(暂无日志)'; });
+
+  /* 开关状态由 content.js 统一维护(唯一真值来源在 chrome.storage.local
+   * 的 autoplayEnabled 键)。这里只读不写,避免两处逻辑分叉。
+   * 用户点击"开启/关闭"是通过 background 转发 START/STOP 实现的。 */
+
+  // 初始化:读取已保存的配置 + 拉取状态
+  chrome.storage.local.get(['rateCeiling', 'autoplayEnabled'], (v) => {
+    if (v && v.rateCeiling) $('ceiling').value = String(v.rateCeiling);
+    if (v && v.autoplayEnabled === true) appendLog('当前:开关为开启状态(程序运行中)');
+    else appendLog('当前:开关为关闭状态');
+  });
+  refresh();
+  const timer = setInterval(refresh, 1500);
+  window.addEventListener('unload', () => clearInterval(timer));
+})();
+</script>
+</body>
+</html>

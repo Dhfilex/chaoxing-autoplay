@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>扩展状态检查</title></head>
+<body style="font:14px/1.7 system-ui,sans-serif;padding:20px;max-width:900px;background:#fafafa">
+<h2 style="margin:0 0 8px">扩展状态检查</h2>
+<p style="margin:0 0 4px;color:#444">代码已自动全选,按 <b>Ctrl+C</b> 复制。</p>
+<p style="margin:0 0 4px;color:#444">切到超星页面 → <b>F12</b> → 【控制台】→ <b>Ctrl+V</b> → <b>回车</b>。</p>
+<p style="margin:0 0 12px;color:#888;font-size:13px">它会告诉你扩展到底有没有在运行、在哪个 frame 里。</p>
+<textarea id="t" style="width:100%;height:56vh;font:12px/1.5 Consolas,monospace;border:1px solid #ccc;border-radius:6px;padding:10px"></textarea>
+<script>
+var t=document.getElementById('t');
+t.value=("(function () {\n  var out = [];\n  out.push(\u0027=== 扩展状态检查 ===\u0027);\n  out.push(\u0027本页面: \u0027 + location.href.slice(0, 80));\n  out.push(\u0027本 frame 有 __dshDump: \u0027 + (typeof window.__dshDump === \u0027function\u0027));\n  out.push(\u0027本 frame 有面板元素: \u0027 + !!document.getElementById(\u0027__dsh_autoplay_panel__\u0027));\n  try {\n    var lg = localStorage.getItem(\u0027__dsh_log__\u0027);\n    out.push(\u0027localStorage 日志: \u0027 + (lg ? JSON.parse(lg).length + \u0027 条\u0027 : \u0027无\u0027));\n  } catch (e) { out.push(\u0027localStorage 读取失败\u0027); }\n  out.push(\u0027\u0027);\n  out.push(\u0027遍历所有 frame:\u0027);\n  var found = 0, scanned = 0;\n  function walk(w, d, label) {\n    if (!w || d \u003e 6 || scanned \u003e 60) return;\n    scanned++;\n    var hasDump = false, hasPanel = false, href = \u0027(跨域)\u0027;\n    try { href = w.location.href; } catch (e) {}\n    try { hasDump = (typeof w.__dshDump === \u0027function\u0027); } catch (e) {}\n    try { hasPanel = !!w.document.getElementById(\u0027__dsh_autoplay_panel__\u0027); } catch (e) {}\n    if (hasDump || hasPanel) {\n      found++;\n      out.push(\u0027  [命中] \u0027 + label + \u0027  dump=\u0027 + hasDump + \u0027  panel=\u0027 + hasPanel);\n      out.push(\u0027         \u0027 + href.slice(-70));\n    }\n    var subs = [];\n    try { subs = Array.from(w.frames || []); } catch (e) { subs = []; }\n    for (var i = 0; i \u003c subs.length; i++) walk(subs[i], d + 1, label + \u0027/\u0027 + i);\n  }\n  walk(window, 0, \u0027self\u0027);\n  out.push(\u0027  扫描 \u0027 + scanned + \u0027 个 frame,命中 \u0027 + found + \u0027 个\u0027);\n  if (!found) {\n    out.push(\u0027\u0027);\n    out.push(\u0027\u003e\u003e\u003e 整棵 frame 树里都没有扩展在运行。\u0027);\n    out.push(\u0027\u003e\u003e\u003e 请确认:1) 在 chrome://extensions 点了 ↻ 重新加载\u0027);\n    out.push(\u0027\u003e\u003e\u003e          2) 关掉所有旧超星标签页,重新打开页面\u0027);\n  }\n  var t = out.join(\u0027\\n\u0027);\n  console.log(t);\n  return t;\n})()\n");
+t.focus();t.select();
+</script>
+</body></html>
