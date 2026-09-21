@@ -37,7 +37,7 @@
    * 的情况,而旧代码的日志与新代码相似,极难分辨,白白浪费了数轮排查。
    * 因此:面板标题与启动日志都显示版本号 —— 用户看一眼就知道挂的是哪一版。
    *   改代码时**请同步上调这个数字**。 */
-  const EXT_VERSION = 'v2.6';
+  const EXT_VERSION = 'v2.7';
   const IGNORED_FRAME_IDS = new Set([
     'reportFrame', 'popFrameId', 'hidePopFrameId', 'voteIframe', 'mindmap', 'ueditor_0',
   ]);
@@ -63,7 +63,27 @@
    * 就绝不点"下一节"。多等几秒的代价,远小于把一整节视频白白跳掉。 */
   const NONVIDEO_GRACE_MS = 3500;      // 新节点观察期:这段时间内不判定"没有视频"
   const VIDEO_BEAT_KEY = '__dsh_video_beat__';
-  const VIDEO_BEAT_STALE_MS = 2500;    // 心跳在这个时间内算"本标签页此刻有视频"
+  const VIDEO_BEAT_STALE_MS = 2500;    // "刚有人看到过视频"的新鲜窗口(节点切换期靠它兜住)
+  /* 同一节点上的心跳兜底有效期(v2.7)。
+   *
+   * 为什么需要它 —— 一个真机事故(2026-09,用户日志):
+   *   ```
+   *   14:13:21 pause 事件 (ended=false, hidden=true)   ← 页面在后台
+   *   ...每 5 秒重复:站点暂停 → 我们 play() → 站点再暂停...
+   *   14:14:00 [blank] 当前节点不是视频 → 跳过(心跳=34s前)
+   *   14:15:00 [blank] 当前节点不是视频 → 跳过(心跳=60s前)
+   *   14:17:00 [blank] 当前节点不是视频 → 跳过(心跳=60s前)
+   *   ```
+   *   页面在后台时,Chrome 会把定时器节流到**约每分钟一次**(看门狗 1s → 1min),
+   *   于是"心跳新鲜窗口 2.5 秒"这个判据**必然失效** —— 心跳最长也就"每分钟刷一次",
+   *   其它 frame 一读就是"过期",三道闸门集体放行,**把正在播放的视频节点当成文档节点跳掉了**。
+   *   用户看到的就是"视频没播就自动进入下一节"。
+   *
+   * 修法:不再只依赖时间新鲜度。心跳里记下**节点键**,只要"同一个节点上出现过视频",
+   * 就一直算"有视频"—— 完全不受定时器节流影响。
+   * 5 分钟这个兜底只用于一种情况:视频被站点彻底移除且再没有任何刷新
+   * (正常的后台节流最坏是 1 分钟一次,离 5 分钟很远)。 */
+  const VIDEO_BEAT_TTL_MS = 5 * 60 * 1000;
   const SKIP_LOCK_KEY = '__dsh_skip_lock__';
   const SKIP_LOCK_TTL = 8000;          // 同一节点在这个时间内只允许一个 frame 发起跳过
 
@@ -158,6 +178,7 @@
     frameTag: '',           // 日志用的 frame 短标识(区分多 frame 来源)
     boundCount: 0,          // 绑定次数:用于确认"同一元素只绑一次"的闸门生效
     startAttempts: 0,       // 确保起播的尝试次数
+    playingLogged: false,   // "视频已开始播放"是否已记录(每次绑定重置)
     noSourceTicks: 0,       // 连续观察到"无源视频"的秒数
     waiter: null,           // 等待视频出现的 { mo, iv },便于 stop() 彻底清理
     intentListenersInstalled: false,  // 用户意图监听是否已装(一个 frame 只装一次,永不复位)
@@ -180,6 +201,10 @@
     userPausedAt: 0,
     userPausedHold: false,
     pausedHoldLogged: false,
+
+    /* ---- 后台标签页相关(v2.7)---- */
+    hiddenPaused: false,             // 是否已判定"暂停是后台导致的"(只记一次日志)
+    visibilityListenerInstalled: false,  // 可见性监听是否已装(一个 frame 只装一次)
     blockedByTask: false,   // 是否因"本节有未完成任务"而暂停(面板据此显示说明)
     blockedKind: 'video',   // 'video' = 视频看完但有练习;'nonvideo' = 本节点本身不是视频
     confirmHandled: false,  // 本次推进是否已处理过任务点确认弹窗(防重复处理)
@@ -328,33 +353,63 @@
    *  存在的理由:播放器 frame 里那几层 about:blank 子 frame**看不到** <video>
    *  —— 视频在它们的**父** frame 里,子树扫描也扫不到,
    *  于是它们照样会认为"本节点不是视频"并去点下一节(真机日志里 5 个 frame 各跳一次)。
-   *  让"看得见视频的那个 frame"定期留下时间戳,其它 frame 读到新鲜心跳就安静等待。 */
+   *  让"看得见视频的那个 frame"留下记录,其它 frame 读到就知道不该跳。
+   *
+   *  v2.7 起**同时记下节点键**:判据从"心跳够不够新"改成"同一节点上出现过视频",
+   *  因为前者在后台标签页会被定时器节流彻底击穿(见 VIDEO_BEAT_TTL_MS 的说明)。 */
   function noteVideoBeat(why) {
     try {
       window.top.sessionStorage.setItem(VIDEO_BEAT_KEY, JSON.stringify({
-        at: Date.now(), why: why || '', href: location.href.slice(-60),
+        at: Date.now(),
+        node: currentNodeKey(),          // ★ 判据的主角
+        why: why || '',
+        href: location.href.slice(-60),
       }));
     } catch { /* 忽略 */ }
   }
 
+  /** 读心跳记录。返回对象(没有则 null)。 */
   function readVideoBeat() {
     try {
       const raw = window.top.sessionStorage.getItem(VIDEO_BEAT_KEY);
-      if (!raw) return 0;
+      if (!raw) return null;
       const o = JSON.parse(raw);
-      return o && o.at ? o.at : 0;
-    } catch { return 0; }
+      return (o && o.at) ? o : null;
+    } catch { return null; }
   }
 
-  function videoBeatFresh() {
-    return (Date.now() - readVideoBeat()) < VIDEO_BEAT_STALE_MS;
+  /** 心跳的**时间戳**(0 = 无)。仅用于诊断显示。 */
+  function readVideoBeatAt() {
+    const b = readVideoBeat();
+    return b ? Number(b.at) || 0 : 0;
+  }
+
+  /** 本节点上是否出现过视频 —— 三道闸门里的关键一票(v2.7 改判据)。
+   *
+   *  两种成立方式:
+   *    ① 心跳很新(<2.5s):刚有 frame 看到过视频。节点切换的空档靠它兜住。
+   *    ② 心跳记的**节点键与当前节点一致**,且没超过 5 分钟兜底:
+   *       这是抗节流的那一条 —— 后台标签页里心跳每分钟才刷一次,
+   *       但仍然能证明"这一节是有视频的",于是不会被误判成文档节点。
+   *
+   *  注意 ② **不能**跨节点生效:上一条视频留下的记录不该拦住新节点,
+   *  否则换到文档节点后会永远跳不过去。 */
+  function videoSeenOnThisNode() {
+    const b = readVideoBeat();
+    if (!b) return false;
+    const age = Date.now() - (Number(b.at) || 0);
+    if (age < VIDEO_BEAT_STALE_MS) return true;                    // ① 刚有人看到
+    if (age >= VIDEO_BEAT_TTL_MS) return false;                    // 太久远,兜底放弃
+    let key = '';
+    try { key = currentNodeKey(); } catch { key = ''; }
+    return !!(b.node && key && b.node === key);                    // ② 同一节点上确实有视频
   }
 
   /** 此刻"有没有视频"——任一来源成立即算有(全局视角)。 */
   function videoPresentNow() {
     try { if (hasPlayableVideoNow()) return true; } catch { /* 忽略 */ }
     try { if (subtreeHasVideo()) return true; } catch { /* 忽略 */ }
-    if (videoBeatFresh()) return true;
+    if (videoSeenOnThisNode()) return true;
     return false;
   }
 
@@ -367,11 +422,22 @@
     return true;
   }
 
-  /** 一句话说清"此刻的视频证据",日志与排障都用它。 */
+  /** 一句话说清"此刻的视频证据",日志与排障都用它。
+   *  v2.7 起心跳那一项会写明**是否计入判据** —— 后台节流时它会显示"同节点,计入",
+   *  一眼就能区分"没有视频"和"有视频但心跳过期了"。 */
   function videoDiagText() {
-    const beat = readVideoBeat();
+    const b = readVideoBeat();
+    const ageS = b ? Math.round((Date.now() - (Number(b.at) || 0)) / 1000) : null;
+    let beatText = '无';
+    if (b) {
+      let key = '';
+      try { key = currentNodeKey(); } catch { key = ''; }
+      const sameNode = !!(b.node && key && b.node === key);
+      beatText = `${ageS}s前(${sameNode ? '同节点,计入' : '异节点'}` +
+                 `${videoSeenOnThisNode() ? ',判定为有视频' : ',不计入'})`;
+    }
     return `本frame有视频=${hasPlayableVideoNow()} 子树有视频=${subtreeHasVideo()} ` +
-           `心跳=${beat ? Math.round((Date.now() - beat) / 1000) + 's前' : '无'} ` +
+           `心跳=${beatText} ` +
            `节点存活=${Math.round(nodeAgeMs())}ms 本frame是播放器模块=${isPlayerFrame}`;
   }
 
@@ -539,6 +605,13 @@
       if (mayShowPanel()) { claimPanel(); renderPanel(); }
       maybeContinueWithoutVideo();
     } catch { /* 忽略 */ }
+
+    /* 页面可见性监听也在这里装 —— 这是每个 frame **一定会跑**的启动路径,
+     * 且装了就不必再装(函数内部有幂等闸门)。
+     * 教训:上一版把它写成了"只定义、没调用"的函数 —— 可见性变化时什么都不发生,
+     * 而结构测试当时只检查"函数存在",检查不到"有没有接线"。
+     * 现在测试里加了"必须被调用"这一条(见第 25 节)。 */
+    attachVisibilityListener();
   }
 
   /**
@@ -2466,6 +2539,7 @@
     S.blockedByTask = false;      // 能绑到新视频,说明任务阻塞已解除(或换了节)
     S.confirmHandled = false;     // 新的推进周期,允许再处理一次确认弹窗
     S.startAttempts = 0;          // 起播重试计数(每次绑定重新计)
+    S.playingLogged = false;      // "已开始播放"每次绑定只记一行
     S.noSourceTicks = 0;          // 无源观察计数
     S.resumeAttempts = 0;
     S.targetRate = S.userRate ?? CONFIG.targetRate;
@@ -2527,6 +2601,14 @@
      * 只要画面在动,就说明"暂停"这件事已经过去,自动化可以继续。
      * 这是持久标记的**唯一正常解除口**(另有开关切换/绑定新视频时的清理)。 */
     clearUserPauseHold('playing');
+    S.hiddenPaused = false;      // 回到播放状态,"后台暂停"的判定作废
+    /* 记一行"真的播起来了"(v2.7)。
+     * 以前这件事靠看门狗里那句日志,而它被 onPlaying 清零计数后**永远不会打印**,
+     * 于是日志无法回答"视频到底有没有播起来" —— 而这是最常被问的问题。 */
+    if (!S.playingLogged) {
+      S.playingLogged = true;
+      log(`视频已开始播放(第 ${S.boundCount || 1} 个绑定,${fmt(S.video && S.video.currentTime)}s 处)`);
+    }
     S.state = 'PLAYING';
     S.resumeAttempts = 0;        // 成功播放即清零,避免历史计数误触发上限
     S.stalls = 0;
@@ -2690,6 +2772,30 @@
     if (v.ended) { renderPanel(); return; }
     if (!S.enabled) return;              // 已停用:绝不干预用户的任何操作
 
+    /* ===== 页面在后台时不要跟站点对着干(v2.7)=====
+     * 真机日志(2026-09):
+     *   ```
+     *   14:13:21 pause 事件 (ended=false, hidden=true)
+     *   14:13:21 检测到视频未开始播放,尝试自动起播
+     *   ...每 5 秒重复一分多钟...
+     *   ```
+     * `hidden=true` 说明**页面在后台**,而站点(超星)的策略就是"不可见就暂停播放"。
+     * 我们的自动恢复于是变成一场拉锯:我们 play() → 站点 pause() → 再 play()……
+     * 既没意义(站点会立刻再暂停),又刷满日志,还会掩盖真正的问题。
+     *
+     * 正确做法:识别出这是"后台导致的暂停",**记一次说明就不再重试**,
+     * 等页面重新可见时(visibilitychange)自动恢复一次 —— 那时站点不会再暂停。 */
+    if (document.hidden) {
+      if (!S.hiddenPaused) {
+        S.hiddenPaused = true;
+        log('页面当前不可见(在后台),站点会暂停播放 —— 这不是故障');
+        log('  切回课程页即可自动继续;若想让它在后台也播,请看面板"详细"里的后台说明');
+      }
+      renderPanel();
+      return;
+    }
+    S.hiddenPaused = false;
+
     /* ===== 归因:这次暂停是不是用户干的? =====
      * 判据:视频本来在播 + 用户刚刚点过页面/按过空格(见 markUserPaused)。
      * 命中即置**持久标记**,并且**在这里就返回** —— 不进入后面的自动恢复逻辑。 */
@@ -2727,6 +2833,31 @@
     renderPanel();
   }
 
+  /* ==================== 页面可见性变化(v2.7)====================
+   * 两件事,都由上面那段真机日志逼出来:
+   *   ① 回到前台 → 把"后台暂停"的摊子收了:尝试恢复播放一次
+   *      (后台时我们刻意不去跟站点拉锯,所以回到前台必须补上这一下);
+   *   ② 回到前台顺手清掉 hiddenPaused 标记,让下一次后台暂停还能记一次日志。
+   * 这个监听器是**匿名且只装一次**的,与用户意图监听同样的纪律。 */
+  function attachVisibilityListener() {
+    if (S.visibilityListenerInstalled) return;   // 永不复位:只装一次
+    S.visibilityListenerInstalled = true;
+    try {
+      document.addEventListener('visibilitychange', () => {
+        if (!S.enabled) return;
+        if (document.hidden) return;
+        /* 回到前台:如果视频停着,补一次恢复 */
+        const v = S.video;
+        if (!v || !v.paused || v.ended) { S.hiddenPaused = false; return; }
+        if (!canAutoResume(Date.now())) { S.hiddenPaused = false; return; }
+        log('页面已回到前台 —— 尝试恢复播放');
+        S.hiddenPaused = false;
+        doPlay('回到前台');
+        renderPanel();
+      });
+    } catch { /* 忽略 */ }
+  }
+
   /* ==================== 启动看门狗:确保真的播起来 ====================
    * 真机联调暴露的 bug:遇到"已看完"的视频时,绑定成功、倍速也设上了,
    * 但 duration=NaN、currentTime=0,视频从未开始播放 —— 既不播也不跳过。
@@ -2760,7 +2891,11 @@
 
     // 已经播起来了 → 清空计数
     if (!v.paused && v.currentTime > 0) {
-      if (S.startAttempts > 0) log('视频已开始播放,启动看门狗退出');
+      /* v2.7:这条日志原来写在 `if (S.startAttempts > 0)` 里,而那条件**永远不成立** ——
+       * 视频真的播起来时 onPlaying 事件会先把 startAttempts 清零,
+       * 等看门狗下一个 tick 跑到这里,条件已经是假(真机日志里从来没有这一行)。
+       * 结果"视频到底播起来了没有"这个最基本的问题,日志回答不了。
+       * 现在改为:由 onPlaying 负责记"已开始播放",这里只负责收尾。 */
       S.startAttempts = 0;
       return;
     }
@@ -3006,7 +3141,18 @@
       pending = inp ? Number(inp.value || inp.getAttribute?.('value') || 0) : 0;
     } catch { pending = 0; }
 
-    const base = `行=${found.rowId} 依据=${found.matchedBy} 层=${found.where}`;
+    /* 证据串里带上**章节标题**(v2.7)。
+     * 真实痛点:日志里只有 `行=cur1216092047` 这种内部编号,用户看到"又在连跳"时
+     * 完全没法判断"跳的到底是哪一节、该不该跳" —— 已经两次被这个困扰。
+     * 标题就在行内的 .posCatalog_name 上(站点自己的入口元素),取一下即可。 */
+    const rowTitle = (() => {
+      try {
+        const el = row.querySelector('.posCatalog_name');
+        const t = el && el.textContent ? String(el.textContent).replace(/\s+/g, ' ').trim() : '';
+        return t ? '《' + t.slice(0, 40) + '》' : '';
+      } catch { return ''; }
+    })();
+    const base = `行=${found.rowId}${rowTitle} 依据=${found.matchedBy} 层=${found.where}`;
 
     if (hasIcon && !pending) {
       return { done: true, how: 'icon', evidence: `${base} 有 .icon_Completed 且无待完成任务点` };
@@ -3110,10 +3256,6 @@
     S.skips++;
     S.advanceDone = true;               // 本节点的处理到此为止
     log(`跳过已看完的节点(第 ${S.skips} 次): ${reason}`);
-    log(`  节点 id=${currentLessonId()}`);
-    /* 上一行在播放器 frame 里**永远是"(未知)"** —— 那个 frame 的 URL 里没有 chapterId。
-     * 而排障时最需要的就是"到底是哪一节",因此再补一行沿祖先链取到的真实节点键。
-     * (真实日志里出现过 `节点 id=(未知)`,等于把最有用的信息丢了。) */
     log(`  节点键=${currentNodeKey()}`);
 
     // 用一个短延时再推进,避免与站点自身的"自动跳转"抢时序
@@ -3515,7 +3657,9 @@
     log(`frame 判定: isPlayerFrame=${isPlayerFrame} ignored=${ignoredHere} ` +
         `hasVideo=${hasPlayableVideoNow()} mayShowPanel=${mayShowPanel()}`);
     log(`  子树扫描: 访问 ${scan.visited} 个 frame,` +
-        `有视频的=${scan.best ? scan.best.href.slice(-40) + '(video=' + scan.best.hasVid + ')' : '无'},` +
+        /* 用 shortUrl 而不是 href.slice(-40):后者取的是**末尾** 40 字符,
+         * 开头被削掉后成了 `odules/video/...` 这种看着像乱码的东西(真机日志里出现过)。 */
+        `有视频的=${scan.best ? shortUrl(scan.best.href) + '(video=' + scan.best.hasVid + ')' : '无'},` +
         `URL 命中播放器的 frame 数=${scan.playerUrlFrameCount}`);
     log(`  面板所有权: ${owner ? owner.id + '(心跳 ' + (Date.now() - owner.at) + 'ms 前)' : '当前无拥有者'}`);
   }

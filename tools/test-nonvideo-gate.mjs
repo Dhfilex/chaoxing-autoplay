@@ -47,7 +47,9 @@ const ANCHORS = {
   subtreeHasVideo: 'function subtreeHasVideo() {',
   noteVideoBeat: 'function noteVideoBeat(why) {',
   readVideoBeat: 'function readVideoBeat() {',
-  videoBeatFresh: 'function videoBeatFresh() {',
+  readVideoBeatAt: 'function readVideoBeatAt() {',
+  videoSeenOnThisNode: 'function videoSeenOnThisNode() {',
+  currentNodeKey: 'function currentNodeKey() {',
   videoPresentNow: 'function videoPresentNow() {',
   canConcludeNonVideo: 'function canConcludeNonVideo() {',
   videoDiagText: 'function videoDiagText() {',
@@ -76,10 +78,16 @@ const pick = (re, what) => {
 };
 const GRACE = Number(pick(/NONVIDEO_GRACE_MS\s*=\s*(\d+)/, 'NONVIDEO_GRACE_MS'));
 const BEAT_STALE = Number(pick(/VIDEO_BEAT_STALE_MS\s*=\s*(\d+)/, 'VIDEO_BEAT_STALE_MS'));
+/* 注意:源里写的是 `5 * 60 * 1000`,正则只捕获到那个 5 —— 必须自己换算成毫秒,
+ * 否则测试会以"5 毫秒"为前提跑,断言全部失真(第一次就是这么挂的)。 */
+const BEAT_TTL = Number(pick(/VIDEO_BEAT_TTL_MS\s*=\s*(\d+)\s*\*\s*60\s*\*\s*1000/, 'VIDEO_BEAT_TTL_MS')) * 60 * 1000;
 const BEAT_KEY = pick(/VIDEO_BEAT_KEY\s*=\s*'([^']+)'/, 'VIDEO_BEAT_KEY');
-check('常量已从源文件读到', Number.isFinite(GRACE) && Number.isFinite(BEAT_STALE) && !!BEAT_KEY,
-      `GRACE=${GRACE} BEAT_STALE=${BEAT_STALE} KEY=${BEAT_KEY}`);
-if (!Number.isFinite(GRACE) || !Number.isFinite(BEAT_STALE) || !BEAT_KEY) process.exit(1);
+check('常量已从源文件读到',
+      Number.isFinite(GRACE) && Number.isFinite(BEAT_STALE) && Number.isFinite(BEAT_TTL) && !!BEAT_KEY,
+      `GRACE=${GRACE} BEAT_STALE=${BEAT_STALE} BEAT_TTL=${BEAT_TTL} KEY=${BEAT_KEY}`);
+if (!Number.isFinite(GRACE) || !Number.isFinite(BEAT_STALE) || !Number.isFinite(BEAT_TTL) || !BEAT_KEY) {
+  process.exit(1);
+}
 
 /* ==================== 2. 搭一个可控时钟的假环境 ==================== */
 /* 真实时钟基准:绝不能用 0 当时间戳 —— 真机里 Date.now() 是一个巨大的数字,
@@ -130,19 +138,23 @@ function makeScope(opts = {}) {
   const code = `
     const NONVIDEO_GRACE_MS = ${GRACE};
     const VIDEO_BEAT_STALE_MS = ${BEAT_STALE};
+    const VIDEO_BEAT_TTL_MS = ${BEAT_TTL};
     const VIDEO_BEAT_KEY = ${JSON.stringify(BEAT_KEY)};
     ${extracted.nodeAgeMs}
     ${extracted.subtreeHasVideo}
     ${extracted.noteVideoBeat}
     ${extracted.readVideoBeat}
-    ${extracted.videoBeatFresh}
+    ${extracted.readVideoBeatAt}
+    ${extracted.videoSeenOnThisNode}
+    ${extracted.currentNodeKey}
     ${extracted.videoPresentNow}
     ${extracted.canConcludeNonVideo}
     ${extracted.videoDiagText}
     ${extracted.logGraceWaitOnce}
     ${extracted.releaseSkipLock}
     ${extracted.cancelPendingSkip}
-    return { nodeAgeMs, subtreeHasVideo, noteVideoBeat, readVideoBeat, videoBeatFresh,
+    return { nodeAgeMs, subtreeHasVideo, noteVideoBeat, readVideoBeat, readVideoBeatAt,
+             videoSeenOnThisNode, currentNodeKey,
              videoPresentNow, canConcludeNonVideo, videoDiagText, logGraceWaitOnce,
              cancelPendingSkip, S, store, logLines };
   `;
@@ -239,10 +251,41 @@ console.log('\n=== 4. 其它 frame 靠"子树"与"心跳"看见视频 ===');
   s2.beat('别的 frame 看到了视频');        // 心跳写在"现在",才算新鲜
   check('心跳新鲜时不允许跳过', s2.canConcludeNonVideo() === false, '看不到 <video> 的子 frame 会误跳');
 
-  s2.at(60000 + BEAT_STALE + 1);
-  check(`心跳过期(${BEAT_STALE}ms 后)→ 恢复允许跳过`,
+  /* ===== v2.7:判据从"心跳够不够新"改成"同一节点上出现过视频" =====
+   * 真机事故(2026-09 用户日志,页面在后台):
+   *   ```
+   *   14:14:00 [blank] 当前节点不是视频 → 跳过(心跳=34s前)
+   *   14:15:00 [blank] 当前节点不是视频 → 跳过(心跳=60s前)
+   *   ```
+   * 页面不可见时 Chrome 把定时器节流到约每分钟一次,心跳因此"永远过期",
+   * 三道闸门集体放行 → **把正在播放的视频节点当成文档节点跳掉了**。
+   * 所以下面这条是本次修复的核心断言:心跳 60 秒前、但**节点一致** → 仍不许跳过。 */
+  s2.at(60000 + 60000);                    // 心跳已 60 秒前(正是节流下的真实情况)
+  check('★ 心跳 60 秒前但节点一致 → 仍然不许跳过(后台节流场景)',
+        s2.canConcludeNonVideo() === false,
+        '只看时间新鲜度 → 后台标签页会把视频节点误判成文档节点跳掉(真机事故)');
+  check('该心跳被判定为"计入"', s2.videoSeenOnThisNode() === true);
+
+  s2.at(60000 + BEAT_TTL + 1);             // 超过兜底有效期
+  check(`超过兜底有效期(${Math.round(BEAT_TTL / 60000)} 分钟)后才允许跳过`,
         s2.canConcludeNonVideo() === true,
-        '心跳不过期 → 之后永远不再跳过任何节点');
+        '没有上限 → 视频被站点移除后会永远卡住不跳');
+
+  /* 跨节点不许生效:上一条视频的记录不能拦住新节点 */
+  const s3 = makeScope({ href: 'https://a/page?chapterId=111', now: 0, startedAt: 0, nodeStartedAt: 0 });
+  s3.at(60000);
+  s3.beat('旧节点上有视频');
+  /* 往前推 10 秒:让心跳**过了"新鲜窗口"但仍在兜底有效期内** ——
+   * 这样才是在考"节点键"那一条判据。否则新鲜窗口先命中,考不到想考的东西
+   * (第一版就是这样,断言看似失败、其实测错了对象)。 */
+  s3.at(70000);
+  s3.location.href = 'https://a/page?chapterId=222';   // 换节点(文档节点)
+  /* URL 变化是**被调用时**才被察觉的 —— 必须先戳一次让 nodeAgeMs 重置计时。 */
+  s3.canConcludeNonVideo();
+  s3.at(70000 + GRACE + 500);                          // 跑满观察期
+  check('换节点后旧心跳不再阻止跳过',
+        s3.canConcludeNonVideo() === true,
+        '跨节点生效 → 换到文档节点后永远跳不过去');
 }
 
 console.log('\n=== 5. 换节点后观察期必须重新计时 ===');
@@ -300,7 +343,7 @@ console.log('\n=== 8. 真正的文档/测验节点仍必须被跳过(别修过�
   s.at(GRACE + 1);
   check('文档/测验节点在观察期后允许跳过', s.canConcludeNonVideo() === true,
         '修过头 → 遇到文档节点会永远卡住');
-  check('此时心跳确实为空', s.readVideoBeat() === 0, '有心跳残留 → 会误判为视频节点');
+  check('此时心跳确实为空', s.readVideoBeat() === null, '有心跳残留 → 会误判为视频节点');
   check('videoPresentNow 为假', s.videoPresentNow() === false);
 }
 

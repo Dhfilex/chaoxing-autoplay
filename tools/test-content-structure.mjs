@@ -487,7 +487,7 @@ console.log('\n=== 16. 非视频节点(测验/文档)必须先跳过,而不是�
         SRC.includes('function readSkipStat') &&
         SRC.includes('function writeSkipStat') &&
         SRC.includes('function clearSkipStat'));
-  check('正常播放后清零计数', /function onPlaying[\s\S]{0,600}?clearSkipStat\(\)/.test(SRC),
+  check('正常播放后清零计数', /function onPlaying[\s\S]{0,1500}?clearSkipStat\(\)/.test(SRC),
         '不清零 → 正常学习时历史计数会误触发熔断');
 
   /* 合规:跳过只是"不看的节点",不得去答卷 */
@@ -533,7 +533,7 @@ console.log('\n=== 17. 播放器 frame 被卸载后,流程必须由顶层 frame 
         /waitedMs >= CONFIG\.nonVideoWaitMs/.test(SRC),
         '用 tries === 12 这类写法 → 一改轮询频率,"6 秒"就静默变成别的值');
   check('找到视频后清除标记', /轮询捕获到视频[\s\S]{0,200}?clearAdvance\(\)/.test(SRC));
-  check('播放确认后也清标记', /function onPlaying[\s\S]{0,800}?clearAdvance\(\)/.test(SRC));
+  check('播放确认后也清标记', /function onPlaying[\s\S]{0,1500}?clearAdvance\(\)/.test(SRC));
   check('标记会过期(避免历史标记误触发)',
         /function readAdvance[\s\S]{0,400}?30000/.test(SRC));
   check('等待视频不再 60 秒就放弃',
@@ -663,12 +663,17 @@ console.log('\n=== 21. v2.3:视频节绝不能被误判成"非视频节点"(重�
   check('子树扫描有缓存(不会每 500ms 全树扫描)',
         /function subtreeHasVideo[\s\S]{0,400}?S\.subtreeVideoAt/.test(SRC));
   check('存在跨 frame 的"有视频"心跳', SRC.includes("VIDEO_BEAT_KEY = '__dsh_video_beat__'") &&
-        SRC.includes('function noteVideoBeat') && SRC.includes('function videoBeatFresh'),
+        SRC.includes('function noteVideoBeat') && SRC.includes('function videoSeenOnThisNode'),
         '播放器 frame 的 about:blank 子 frame 看不到 <video> → 它们会去点下一节');
-  check('心跳带过期时间', SRC.includes('VIDEO_BEAT_STALE_MS = 2500'));
+  check('心跳带新鲜窗口', SRC.includes('VIDEO_BEAT_STALE_MS = 2500'));
+  /* v2.7:判据从"时间新鲜"改成"同一节点上出现过视频" —— 后者不受后台节流影响 */
+  check('心跳记下节点键(抗后台节流的核心)', /function noteVideoBeat[\s\S]{0,500}?node: currentNodeKey\(\)/.test(SRC),
+        '只记时间戳 → 后台标签页里心跳永远"过期",视频节点会被误判成文档节点(真机事故)');
+  check('同一节点的心跳不受时间新鲜度限制', /function videoSeenOnThisNode[\s\S]{0,900}?b\.node === key/.test(SRC));
+  check('跨节点的心跳不生效', /function videoSeenOnThisNode[\s\S]{0,900}?return false;\s*\n\s*\}/.test(SRC));
   check('绑上视频即写心跳', /function bind\(v\)[\s\S]{0,1200}?noteVideoBeat\(/.test(SRC));
   check('看门狗定期刷新心跳', /S\.watchdog = setInterval[\s\S]{0,700}?noteVideoBeat\(/.test(SRC));
-  check('判据综合三种来源', /function videoPresentNow\(\)[\s\S]{0,500}?hasPlayableVideoNow\(\)[\s\S]{0,200}?subtreeHasVideo\(\)[\s\S]{0,200}?videoBeatFresh\(\)/.test(SRC));
+  check('判据综合三种来源', /function videoPresentNow\(\)[\s\S]{0,500}?hasPlayableVideoNow\(\)[\s\S]{0,200}?subtreeHasVideo\(\)[\s\S]{0,200}?videoSeenOnThisNode\(\)/.test(SRC));
 
   /* ---- 环节 ③:排定的点击必须可撤销(本次事故的直接死因) ---- */
   check('跳过的定时器被保存下来(可撤销)',
@@ -931,6 +936,69 @@ console.log('\n=== 24. v2.6:用户手动暂停必须一直被尊重(方案 A) ==
         'MutationObserver 只管自己 → 轮询 0.5 秒后又"捕获"一次,白跑一遍并多打一行日志');
 
   check('版本号已同步且不低于 v2.6', verOk('2.6'),
+        `代码 v${CODE_VER} / manifest ${MF_VER}`);
+}
+
+console.log('\n=== 25. v2.7:后台标签页不再被误判成"非视频节点" ===');
+{
+  /* 真机日志(2026-09,用户报告"视频没播就自动进入下一节"):
+   *   ```
+   *   14:13:21 pause 事件 (ended=false, hidden=true)   ← 页面在后台
+   *   ...站点暂停 → 我们 play() → 站点再暂停,每 5 秒拉锯一分多钟...
+   *   14:14:00 [blank] 当前节点不是视频 → 跳过(心跳=34s前)
+   *   14:15:00 [blank] 当前节点不是视频 → 跳过(心跳=60s前)
+   *   ```
+   * 根因:页面不可见时 Chrome 把定时器节流到**约每分钟一次**,
+   * 而"有视频"的心跳判据是"时间戳在 2.5 秒内" → 在后台**必然过期**
+   * → 三道闸门集体放行 → 正在播放的视频节点被当成文档节点跳掉。
+   *
+   * 这一节把两条修复都钉住:判据改为**按节点**、后台不再与站点拉锯。 */
+
+  /* ---- ① 心跳判据:按节点,而不是按时间新鲜度 ---- */
+  check('心跳记录节点键', /node: currentNodeKey\(\)/.test(SRC));
+  check('兜底有效期常量存在且 ≥1 分钟(节流最坏 1 分钟一次)',
+        (() => {
+          const m = /VIDEO_BEAT_TTL_MS\s*=\s*(\d+)\s*\*\s*60\s*\*\s*1000/.exec(SRC);
+          return !!m && Number(m[1]) >= 1;
+        })(),
+        '兜底比节流周期还短 → 后台照样误判');
+  check('同节点的心跳在兜底期内一律计入',
+        /function videoSeenOnThisNode[\s\S]{0,1000}?b\.node === key/.test(SRC),
+        '仍然只看时间新鲜度 → 后台标签页会误跳视频节点');
+  check('诊断串说明心跳是否计入判据',
+        /心跳=\$\{beatText\}/.test(SRC) && SRC.includes('同节点,计入'),
+        '只显示"多少秒前" → 分不清"没有视频"和"有视频但心跳过期"');
+
+  /* ---- ② 后台不与站点拉锯 + 回前台自动恢复 ---- */
+  check('识别"后台导致的暂停"', /if \(document\.hidden\) \{/.test(SRC) &&
+        /S\.hiddenPaused = true/.test(SRC),
+        '继续每 5 秒 play() 一次 → 与站点拉锯、刷满日志,问题被掩盖');
+  check('后台暂停只记一次日志', /if \(!S\.hiddenPaused\) \{[\s\S]{0,400}?log\('页面当前不可见/.test(SRC));
+  check('存在页面可见性监听', SRC.includes('function attachVisibilityListener'));
+  /* 这条是本轮自己踩的坑:函数写了、却忘了调用 —— 结构测试当时只查"函数存在" */
+  check('★ 可见性监听确实被接上了线(不只是定义)',
+        /attachVisibilityListener\(\);\s*\n\s*\}/.test(SRC),
+        '定义了却没人调用 → 回到前台什么都不发生,而且测不出来');
+  check('回到前台会补一次恢复播放',
+        /visibilitychange[\s\S]{0,700}?doPlay\('回到前台'\)/.test(SRC));
+  check('可见性监听只装一次', /if \(S\.visibilityListenerInstalled\) return;/.test(SRC));
+
+  /* ---- ③ 上一轮确认的四个小修 ---- */
+  check('跳过日志带上章节标题(便于人工核对)',
+        SRC.includes('posCatalog_name') && /const base = `行=\$\{found\.rowId\}\$\{rowTitle\}/.test(SRC),
+        '只有 cur<id> 编号 → 用户没法判断"跳的到底是哪一节"');
+  check('"视频已开始播放"改由 playing 事件记录(原先那条是死日志)',
+        /function onPlaying[\s\S]{0,1200}?log\(`视频已开始播放/.test(SRC) &&
+        !SRC.includes("if (S.startAttempts > 0) log('视频已开始播放"),
+        'onPlaying 先清零了计数 → 看门狗里那句永远不会打印');
+  check('不再打印永远为"(未知)"的节点 id',
+        !SRC.includes('节点 id=${currentLessonId()}') && !SRC.includes("'  节点 id='"),
+        '播放器 frame 里那行永远是"(未知)",纯噪音');
+  check('诊断串用 shortUrl 而不是截末尾',
+        !SRC.includes('scan.best.href.slice(-40)') && /有视频的=\$\{scan\.best \? shortUrl\(/.test(SRC),
+        '取末尾 40 字符会把开头削掉,显示成 `odules/video/...` 这种像乱码的东西');
+
+  check('版本号已同步且不低于 v2.7', verOk('2.7'),
         `代码 v${CODE_VER} / manifest ${MF_VER}`);
 }
 
