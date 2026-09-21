@@ -37,7 +37,7 @@
    * 的情况,而旧代码的日志与新代码相似,极难分辨,白白浪费了数轮排查。
    * 因此:面板标题与启动日志都显示版本号 —— 用户看一眼就知道挂的是哪一版。
    *   改代码时**请同步上调这个数字**。 */
-  const EXT_VERSION = 'v2.8';
+  const EXT_VERSION = 'v2.9';
   const IGNORED_FRAME_IDS = new Set([
     'reportFrame', 'popFrameId', 'hidePopFrameId', 'voteIframe', 'mindmap', 'ueditor_0',
   ]);
@@ -179,7 +179,6 @@
     nodeStartedAt: 0,       // 当前学习节点的计时起点(见 nodeAgeMs)
     nodeHref: '',           // 上一次见到的 URL(用变化来识别"站内换了节点")
     graceLogged: false,     // 观察期原因是否已记过一次(防刷屏)
-    skipLoggedNode: '',     // "判定为跳过"的日志已经为哪个节点记过(同一节点只解释一次)
     subtreeVideoAt: 0,      // 子树视频扫描缓存的时间戳
     subtreeVideoOk: false,  // 子树视频扫描缓存的结果
     skipTimer: null,        // 已排定但尚未执行的"跳过非视频节点"定时器(必须可撤销!)
@@ -358,7 +357,6 @@
       S.nodeHref = href;
       S.nodeStartedAt = Date.now();
       S.graceLogged = false;          // 新节点:观察期日志允许再记一次
-      S.skipLoggedNode = '';          // 新节点:"判定为跳过"的日志允许再记一次
     }
     /* 兜底同理:算不出基准时返回 0(即"刚进入观察期")。
      * 方向是安全的 —— 宁可多等,不可误跳。 */
@@ -708,25 +706,11 @@
     S.whyNoContinueLogged = false;
     if (!markedDone) noteSkippedUnfinished(cur, adv);
 
-    /* ===== 这三行日志按**节点**去重(治刷屏,v2.5)=====
-     * 真实日志灾难:同一个节点上,5 个 frame 各按 500ms 节奏打这三行,
-     * 十几秒就刷了几百行;而持久日志上限只有 PLOG_MAX = 240 条 ——
-     * 结果是**把有用的历史整段冲掉**:用户贴来的一屏日志里,
-     * 只剩这段刷屏,视频绑定、倍速、播完这些关键行全都看不到了。
-     *
-     * 更荒唐的是:这些行绝大多数对应的是"其实什么都没做" ——
-     * 真正决定动不动手的去重与跨 frame 锁在 skipNonVideoNode() 里,
-     * 多数时候直接 return。所以**日志必须跟着"动作"走,而不是跟着 tick 走**。
-     *
-     * 注意 noteSkippedUnfinished 放在去重之外:它自带按 id 去重,
-     * 与日志去重是两件事,不能一起被跳过。 */
-    const nodeKey = currentNodeKey();
-    if (S.skipLoggedNode !== nodeKey) {
-      S.skipLoggedNode = nodeKey;
-      log(`当前节点不是视频 → 跳过(观察期 ${Math.round(nodeAgeMs())}ms 内全树均无视频)`);
-      if (cur && cur.evidence) log(`  该节状态: ${cur.evidence}`);
-      log(`  视频证据: ${videoDiagText()}`);
-    }
+    /* 记账放在这里(自带按 id 去重)。
+     * 判定日志**不在这里** —— v2.9 把它挪进了 skipNonVideoNode() 的"动作侧",
+     * 理由见那段注释:页面上有 6 个 blank frame,每个都判定一次,
+     * 若各自打印三行,一个节点就是 18 行噪音,而真正动手的只有 1 个。 */
+    if (!markedDone) noteSkippedUnfinished(cur, adv);
     clearAdvance();
     skipNonVideoNode();
   }
@@ -2381,6 +2365,25 @@
     }
 
     const inWindow = stat.hits.length;
+
+    /* ===== 判定详情只由"真正要动手的 frame"打印(v2.9)=====
+     * 走到这里说明:本 frame 已抢到跨 frame 锁、且本节点还没被处理过 ——
+     * 也就是**只有本 frame 会真的去点"下一节"**。
+     *
+     * 为什么要挪到这里:页面上有 6 个 about:blank 子 frame,每个都会独立判定
+     * "当前节点不是视频";v2.5 的去重只做到"同一 frame 同一节点一次",
+     * 于是真机日志里一个节点就有 18 行(6 frame × 3 行),而动手的只有 1 个。
+     * 现在详情跟着**动作**走 —— 这正是 v2.5 定下的原则"日志跟着动作走,
+     * 不跟着 tick 走",当时只做了一半。
+     *
+     * 证据在动作侧重新取一次:多花一次 isCurrentLessonCompleted() 的代价,
+     * 换来的是"日志里出现的每一行都对应一件真实发生的事"。 */
+    log(`当前节点不是视频 → 跳过 · 观察期 ${Math.round(nodeAgeMs())}ms 内全树均无视频`);
+    try {
+      const cur = isCurrentLessonCompleted();
+      if (cur && cur.evidence) log(`  该节状态: ${cur.evidence}`);
+    } catch { /* 判定失败不影响跳过 */ }
+    log(`  视频证据: ${videoDiagText()}`);
     log(`跳过非视频节点(累计 ${stat.total} 次,近 30 秒 ${inWindow} 次) · 节点=${String(nodeKey).slice(0, 24)}`);
     if (stat.total === TOTAL_SOFT_MAX) {
       log(`  注意:已累计跳过 ${stat.total} 节,规模异常 —— 若课程正常请忽略此提示`);
@@ -2642,7 +2645,17 @@
      * 只要画面在动,就说明"暂停"这件事已经过去,自动化可以继续。
      * 这是持久标记的**唯一正常解除口**(另有开关切换/绑定新视频时的清理)。 */
     clearUserPauseHold('playing');
-    S.hiddenPaused = false;      // 回到播放状态,"后台暂停"的判定作废
+    /* ===== v2.9:"后台暂停"状态只允许在**页面可见**时解除 =====
+     * 曾经的写法是无条件清掉它 —— 而后台恢复**每次都会让视频短暂播放**,
+     * 于是 playing 事件把它清成 false,下一次 pause 又走"首次"分支:
+     * 重试计数被清零、退避间隔被清零、提示重复打印。
+     * 真机日志的后果:回到前台时小结写着"自动恢复尝试了 **0** 次",
+     * 而那句"程序将自动持续重试恢复"在几十分钟里出现了 5 次。
+     *
+     * 教训与 S.stalls 那次**一模一样**:瞬时成功(一个毫秒级的 playing 事件)
+     * 不等于问题已解除。**凡是用"短暂成功信号"去清状态,都要先问一句:
+     * 这个信号能证明问题真的过去了吗?** */
+    if (!document.hidden) S.hiddenPaused = false;
     /* 记一行"真的播起来了"(v2.7)。
      * 以前这件事靠看门狗里那句日志,而它被 onPlaying 清零计数后**永远不会打印**,
      * 于是日志无法回答"视频到底有没有播起来" —— 而这是最常被问的问题。 */
@@ -2906,6 +2919,11 @@
         if (!canAutoResume(Date.now())) return;
         log('页面已回到前台 —— 尝试恢复播放');
         doPlay('回到前台');
+        /* 刷新卡死检测的计时基准(v2.9)。
+         * 否则看门狗紧接着就会算"已经卡了 50 秒"再 try() 一次 ——
+         * 同一秒里两个 play() 并发,日志也重复(真机日志里见过)。 */
+        S.lastTime = v.currentTime;
+        S.lastTick = Date.now();
         renderPanel();
       });
     } catch { /* 忽略 */ }

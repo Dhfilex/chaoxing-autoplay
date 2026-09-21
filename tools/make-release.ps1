@@ -44,8 +44,23 @@ Copy-Item "$srcExt\background.js" "$root\extension\" -Force
 Copy-Item "$srcExt\content.js"    "$root\extension\" -Force
 Copy-Item "$srcExt\popup.html"    "$root\extension\" -Force
 Copy-Item "$srcExt\icons\*.png"   "$root\extension\icons\" -Force
+
+# 顺带刷新"固定加载路径" release\current\extension。
+# 为什么在这里做:那是**浏览器实际加载的目录**,它要是落后一个版本,
+# 用户在 chrome://extensions 里点重新加载也只会拿到旧代码 ——
+# 文档 10.4.1 记录过一次这样的事故(表现为"扩展完全不生效",而且不报错)。
+# 统一由这条命令刷新,就不会出现"版本化包是新的、加载路径是旧的"。
+$cur = 'release\current\extension'
+New-Item -ItemType Directory -Force -Path "$cur\icons" | Out-Null
+Copy-Item "$srcExt\manifest.json" "$cur\" -Force
+Copy-Item "$srcExt\background.js" "$cur\" -Force
+Copy-Item "$srcExt\content.js"    "$cur\" -Force
+Copy-Item "$srcExt\popup.html"    "$cur\" -Force
+Copy-Item "$srcExt\icons\*.png"   "$cur\icons\" -Force
+
 $newest = (Get-Item "$srcExt\content.js").LastWriteTime
 Write-Host ("  ✓ 已同步扩展文件(源码 content.js 修改时间 {0:yyyy-MM-dd HH:mm:ss})" -f $newest) -ForegroundColor Green
+Write-Host "  ✓ 已同时刷新固定加载路径 release\current\extension" -ForegroundColor Green
 
 # ---------- 1. 版本号一致性 ----------
 Write-Host "`n[1/5] 校验版本号一致性" -ForegroundColor Cyan

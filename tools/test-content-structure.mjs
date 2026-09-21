@@ -835,16 +835,28 @@ console.log('\n=== 23. v2.5:真机日志暴露的五个问题(逐条回归) ==='
   check('提示文案点明"站点的正常拦截,不是故障"',
         SRC.includes('属于站点的正常拦截(不是故障)'));
 
-  /* ---- 问题 3:日志刷屏把历史冲掉 ---- */
-  check('"判定为跳过"的日志按节点去重',
-        SRC.includes('skipLoggedNode') &&
-        /if \(S\.skipLoggedNode !== nodeKey\)[\s\S]{0,400}?log\(`当前节点不是视频/.test(SRC),
-        '每个 tick 每个 frame 都打三行 → 240 条的持久日志被瞬间冲光');
-  check('换节点时允许重新记一次',
-        /S\.skipLoggedNode = ''/.test(SRC));
-  check('记账(noteSkippedUnfinished)不被日志去重连带跳过',
-        /if \(!markedDone\) noteSkippedUnfinished\(cur, adv\);[\s\S]{0,900}?skipLoggedNode/.test(SRC),
-        '把记账一起跳过 → "已跳过的未完成节"会漏计');
+  /* ---- 问题 3:日志刷屏把历史冲掉 ----
+   * v2.5 做到"同一 frame 同一节点只记一次";v2.9 进一步把它挪到**动作侧** ——
+   * 因为页面上有 6 个 blank frame,每个都会判定一次,各自打印就是 18 行噪音,
+   * 而真正动手的只有抢到跨 frame 锁的那一个。 */
+  check('跳过详情由"动作侧"打印(而不是每个 frame 各打一份)',
+        /function skipNonVideoNode\(\)[\s\S]{0,3000}?log\(`当前节点不是视频 → 跳过/.test(SRC),
+        '每个 frame 各打三行 → 一个节点 18 行噪音,持久日志被冲光;' +
+        '而真正动手的只有 1 个 frame(日志必须跟着动作走)');
+  check('判定详情在拿到跨 frame 锁之后才打印',
+        (() => {
+          const from = SRC.indexOf('function skipNonVideoNode()');
+          const body = SRC.slice(from, from + 6000);
+          const lock = body.indexOf('readSkipLock()');
+          const logAt = body.indexOf('log(`当前节点不是视频');
+          return from > -1 && lock > -1 && logAt > -1 && lock < logAt;
+        })(),
+        '抢锁之前就打印 → 没动手的 frame 也会刷一行');
+  check('不再残留已废弃的日志去重状态', !SRC.includes('skipLoggedNode'),
+        '旧状态没人读却还留着 → 下次改动会以为它还有用');
+  check('记账(noteSkippedUnfinished)仍在判定侧保留',
+        /if \(!markedDone\) noteSkippedUnfinished\(cur, adv\);/.test(SRC),
+        '把记账一起挪走/删掉 → "已跳过的未完成节"会漏计');
 
   /* ---- 问题 4:失败要还锁 + 有界重试 ---- */
   check('找不到按钮时先释放跨 frame 锁',
@@ -1068,6 +1080,38 @@ console.log('\n=== 26. v2.8:后台被暂停后,程序自己把视频播下去 ==
         /if \(S\.hiddenPaused\) \{[\s\S]{0,200}?不再走卡死恢复/.test(SRC));
 
   check('版本号已同步且不低于 v2.8', verOk('2.8'),
+        `代码 v${CODE_VER} / manifest ${MF_VER}`);
+}
+
+console.log('\n=== 27. v2.9:后台恢复的计数与日志失真 ===');
+{
+  /* 真机日志(v2.8 运行中)暴露的三件事:
+   *   ① 回到前台时小结写着"后台期间自动恢复尝试了 **0** 次";
+   *   ② "程序将自动持续重试恢复"这句话在几十分钟里重复出现 5 次(它只在第 1 次时打印);
+   *   ③ 一个节点被 6 个 blank frame 各打印三行判定详情(共 18 行)。
+   * ①② 是同一个根因:onPlaying 无条件清掉 hiddenPaused ——
+   * 而后台恢复**每次都会让视频短暂播放**,于是状态被反复清掉、计数反复归零。 */
+
+  check('★ 页面隐藏时 playing 事件不得解除"后台暂停"状态',
+        /if \(!document\.hidden\) S\.hiddenPaused = false;/.test(SRC),
+        '无条件清除 → 重试计数/退避间隔/日志提示全部失真,回到前台还显示"尝试了 0 次"');
+  check('页面可见时仍然会正常解除',
+        /if \(!document\.hidden\) S\.hiddenPaused = false;/.test(SRC));
+  check('回到前台的小结保留真实次数与时长',
+        /后台期间自动恢复尝试了 \$\{S\.hiddenTries \|\| 0\} 次/.test(SRC));
+
+  /* ③ 日志挪到动作侧(见第 23 节的断言,这里补一条"计数不被瞬时信号重置"的通用纪律) */
+  check('重试计数只在"新的一段后台暂停"开始时归零',
+        (() => {
+          const hits = SRC.match(/S\.hiddenTries = 0;/g) || [];
+          return hits.length === 3;   // onPause 首次进入、回到前台、stop()
+        })(),
+        '在别处也清零 → 计数永远停在 1,v2.8 的日志就是这个症状');
+
+  check('回到前台恢复时刷新卡死检测基准(避免同一秒两个 play)',
+        /doPlay\('回到前台'\);[\s\S]{0,400}?S\.lastTick = Date\.now\(\);/.test(SRC));
+
+  check('版本号已同步且不低于 v2.9', verOk('2.9'),
         `代码 v${CODE_VER} / manifest ${MF_VER}`);
 }
 
