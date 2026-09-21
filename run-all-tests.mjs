@@ -74,6 +74,11 @@ const SUITES = [
     what: '存储变化解析、幂等同步、只认开关这一个键;回放"关掉开关其它 frame 还在动手"的事故',
   },
   {
+    name: '用户暂停必须被尊重(v2.6)',
+    path: 'tools/test-pause-hold.mjs',
+    what: '唯一判据 canAutoResume:归因窗口、持久让路、解除口;回放"暂停后视频却走到末尾"',
+  },
+  {
     name: 'content.js 结构不变量',
     path: 'tools/test-content-structure.mjs',
     what: '关键赋值未丢失、渲染永不抛出、开关默认值、面板 UI、渲染变量声明',

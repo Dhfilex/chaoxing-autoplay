@@ -37,7 +37,7 @@
    * 的情况,而旧代码的日志与新代码相似,极难分辨,白白浪费了数轮排查。
    * 因此:面板标题与启动日志都显示版本号 —— 用户看一眼就知道挂的是哪一版。
    *   改代码时**请同步上调这个数字**。 */
-  const EXT_VERSION = 'v2.5';
+  const EXT_VERSION = 'v2.6';
   const IGNORED_FRAME_IDS = new Set([
     'reportFrame', 'popFrameId', 'hidePopFrameId', 'voteIframe', 'mindmap', 'ueditor_0',
   ]);
@@ -75,6 +75,14 @@
     maxStalls: 6,           // 单次会话最多卡死恢复次数
     maxResumeAttempts: 10,  // 意外暂停的自动恢复上限(防无限重试)
     maxStartAttempts: 8,    // 确保起播的最大尝试次数(约 8 秒)
+
+    /* ---- 用户暂停的**归因窗口**(v2.6,毫秒)----
+     * 用户点了页面之后,多久内到来的 pause 事件才算"这是他按的"。
+     * 窗口刻意取短:太长会把站点自己的暂停也算到用户头上,
+     * 那样程序就再也不自动恢复了(宁可少恢复也不抢用户操作 —— 但也不能反过来把
+     * 站点的暂停误判成用户的,那会让自动化整体失效)。
+     * 注意这只是**归因**窗口;一旦归因成功,停住的决定是**持久**的(见 S.userPausedHold)。 */
+    userPauseAttribMs: 2000,
 
     /* ---- 已完成节点的跳过策略 ---- */
     skipCompleted: true,    // 是否跳过"已看完"的节点
@@ -157,6 +165,21 @@
     watchdogVideo: null,    // 看门狗当前看守的元素(用于判断是否需要重启)
     userRate: null,         // 用户在面板下拉框里显式选择的倍速(null = 用默认上限)
     rateSelectSig: '',      // 下拉框内容的签名,避免每帧重建打断用户操作
+
+    /* ---- 用户暂停(v2.6:从"让路 5 秒"改成"一直让路")----
+     * userPausedAt   —— 最近一次"用户在视频正在播放时点了页面"的时刻。
+     *                   它只用于**归因**:判断紧接着到来的 pause 事件是不是用户干的。
+     * userPausedHold —— 归因成功的持久标记:**只要它为 true,程序绝不自动恢复播放**。
+     *
+     * 为什么要分两个:v2.5 及以前只有一个 5 秒过期的标记,于是:
+     *   - 日志写着"不再自动恢复",而看门狗每秒调用的 ensureStarted() 压根不看它
+     *     → 用户手动暂停后 1 秒就被抢回去(真机日志实锤);
+     *   - 就算补上看门狗,5 秒后照样恢复 —— 与用户"我自己暂停不了视频"的诉求不符。
+     * 现在:归因窗口仍是短的(避免误判),但**决定是持久的**,
+     * 直到用户自己让视频重新播起来(playing 事件)才解除。 */
+    userPausedAt: 0,
+    userPausedHold: false,
+    pausedHoldLogged: false,
     blockedByTask: false,   // 是否因"本节有未完成任务"而暂停(面板据此显示说明)
     blockedKind: 'video',   // 'video' = 视频看完但有练习;'nonvideo' = 本节点本身不是视频
     confirmHandled: false,  // 本次推进是否已处理过任务点确认弹窗(防重复处理)
@@ -1213,7 +1236,8 @@
     refreshMuteSelect();// 静音下拉框同步
 
     const okStates = ['PLAYING', 'RATE_OK', 'ADVANCED'];
-    const warnStates = ['WAITING_VIDEO', 'GUARD_WAIT', 'RECOVERING', 'STALLED'];
+    /* USER_PAUSED 归到"橙色"一类:它不是故障,但确实需要你知道"现在为什么不动"。 */
+    const warnStates = ['WAITING_VIDEO', 'GUARD_WAIT', 'RECOVERING', 'STALLED', 'USER_PAUSED'];
     dot.className = 'dot' + (okStates.includes(S.state) ? ' ok'
       : warnStates.includes(S.state) ? ' warn'
       : S.state === 'BLOCKED' ? ' err' : '');
@@ -1238,6 +1262,11 @@
     const skippedList = readSkippedList();
     if (skippedList.length) {
       common.push(['已跳过的未完成节', `${skippedList.length} 节(进度不会到 100%)`]);
+    }
+
+    /* 用户暂停时,把"为什么不动"直接写在常用区 —— 用户第一眼就能看到怎么继续 */
+    if (S.userPausedHold) {
+      common.push(['暂停', '已按你的暂停停住 —— 点播放器继续']);
     }
 
     let completion = '尚未检测';
@@ -1365,6 +1394,9 @@
       PREPARING: '准备中', WAITING_VIDEO: '等视频', GUARD_WAIT: '待切换',
       ADVANCING: '切集中', SKIPPED: '已跳过', RECOVERING: '恢复中',
       BLOCKED: '已暂停', SKIP_PENDING: '待确认', COMPLETED: '已完成',
+      /* v2.6:用户手动暂停后程序停住的状态。文案必须**说清是谁按的、怎么继续** ——
+       * 否则用户会以为程序坏了(这正是 v2.5 之前"看着像不听我的"那种困惑)。 */
+      USER_PAUSED: '按你的暂停停住',
     })[state] || state;
   }
 
@@ -2490,6 +2522,11 @@
   }
 
   function onPlaying() {
+    /* ===== 视频重新播起来了 → 解除"用户暂停"的持久标记 =====
+     * 触发来源不区分:你自己点了播放器、站点自己起播、或者换了新视频 ——
+     * 只要画面在动,就说明"暂停"这件事已经过去,自动化可以继续。
+     * 这是持久标记的**唯一正常解除口**(另有开关切换/绑定新视频时的清理)。 */
+    clearUserPauseHold('playing');
     S.state = 'PLAYING';
     S.resumeAttempts = 0;        // 成功播放即清零,避免历史计数误触发上限
     S.stalls = 0;
@@ -2519,9 +2556,79 @@
    * 现在的要求是:**用户手动暂停优先级最高**。判断方式见 markUserPaused()。
    * 宁可少恢复(漏掉站点自己的暂停),也不可抢用户的操作 ——
    * 因为抢用户操作是"工具失控",漏恢复只是"工具没帮上忙"。
+   *
+   * ===== v2.6:从"让路 5 秒"升级为"一直让路" =====
+   * 真机日志(2026-09)露出马脚:
+   *   ```
+   *   16:58:37 检测到用户暂停意图(点击页面)—— 不再自动恢复
+   *   16:58:37 pause 事件 (ended=false)
+   *   16:58:41 视频已经走到 8:50 的末尾并 ended        ← 暂停若真生效,它不可能自己走完
+   *   ```
+   * 两处根因:
+   *   ① **看门狗每秒调用的 ensureStarted() 完全不看这个标记** —— 它只看 S.enabled,
+   *      发现视频暂停就 doPlay(),于是你的暂停在 1 秒内被抢回去;
+   *   ② 标记本身 5 秒就自动过期,所以就算补上看门狗,5 秒后照样恢复。
+   * 换句话说:那句"不再自动恢复"的日志**是假的**。
+   *
+   * 现在拆成"短归因 + 持久决定":
+   *   - 归因窗口(USER_PAUSE_ATTRIB_MS)仍然短 —— 只为判断"这次暂停是不是你干的",
+   *     窗口短才不会被站点自己的暂停误判;
+   *   - 一旦判定是你干的,置**持久标记** userPausedHold,看门狗与自动恢复都必须绕开它;
+   *   - 解除的唯一条件:视频**重新播起来**(playing 事件)—— 无论你自己点的播放,
+   *     还是站点自己起播,都算这件事过去了,自动化随之恢复;
+   *   - 停用/重新开启开关、绑定新视频也会清掉它(那是新的上下文)。
+   * 面板会显示「按你的暂停停住」,让你知道它为什么不动、以及点播放器就能继续。
    */
-  let userPaused = false;
-  let userPausedTimer = null;
+
+  /** 这次停顿是否应归因于"用户主动暂停"?
+   *  纯函数(只读状态 + 时间),便于行为测试。 */
+  function isUserPauseIntent(now) {
+    const t = Number(S.userPausedAt) || 0;
+    if (!t) return false;
+    return (Number(now) || 0) - t <= CONFIG.userPauseAttribMs;
+  }
+
+  /** ===== 唯一的"能不能自动恢复播放"判据 =====
+   *
+   * 为什么要把判断收成一个函数:v2.5 的事故形态是
+   * **"同一个条件被抄在两处,其中一处忘了写"** ——
+   * `onPause` 的延时回调看了用户暂停标记,而看门狗每秒调用的 `ensureStarted()`
+   * 没看,于是"尊重用户暂停"这件事只成立了一半,用户按下的暂停在 1 秒内被抢回去。
+   *
+   * 现在所有"想让它重新播起来"的路径都必须先问这个函数,
+   * 增删条件只需要改这一处,就不会再出现"某条路径漏判"。
+   */
+  function canAutoResume(now) {
+    if (!S.enabled) return false;                       // 已停用:绝不干预
+    if (S.userPausedHold) return false;                 // 用户按的暂停 → 持久让路
+    if (isUserPauseIntent(now)) return false;           // 归因窗口内也不抢
+    return true;
+  }
+
+  /** 置"用户暂停"持久标记。返回是否发生了变化(便于日志与测试)。 */
+  function setUserPauseHold(now) {
+    if (S.userPausedHold) return false;
+    S.userPausedHold = true;
+    S.state = 'USER_PAUSED';
+    log('已按你的暂停停住 —— 在你让视频重新播起来之前,程序不会自动恢复');
+    log('  (点播放器上的播放按钮即可继续;或关掉再打开一次开关)');
+    return true;
+  }
+
+  /** 解除"用户暂停"持久标记。返回是否发生了变化。
+   *  唯一的正常解除口是"视频重新播起来了"(playing 事件);开关与换节点也会清。 */
+  function clearUserPauseHold(why) {
+    if (!S.userPausedHold) return false;
+    S.userPausedHold = false;
+    S.userPausedAt = 0;
+    log(`视频已重新播放 —— 退出"按你的暂停停住",自动化恢复${why ? '(' + why + ')' : ''}`);
+    return true;
+  }
+
+  /** 面板与日志共用的一句话:当前为什么停在暂停状态。 */
+  function pauseHoldReason() {
+    return S.userPausedHold ? '已按你的暂停停住(点播放器继续即可恢复自动化)' : '';
+  }
 
   /** 判断某次事件是否发生在我们的面板 UI 内。
    *
@@ -2564,14 +2671,16 @@
     const v = S.video;
     if (!v || v.paused || v.ended) return;
 
-    const wasPaused = userPaused;
-    userPaused = true;
-    clearTimeout(userPausedTimer);
-    // 5 秒内视为用户仍想暂停;之后自动过期,避免永久禁用恢复能力
-    userPausedTimer = setTimeout(() => { userPaused = false; }, 5000);
+    /* 只更新**归因时刻**:它不直接决定"要不要恢复",
+     * 而是让紧接着到来的 pause 事件能判断"这是用户干的"。
+     * 决定权交给 onPause 里的 userPausedHold —— 那是持久的。 */
+    const wasRecent = isUserPauseIntent(Date.now());
+    S.userPausedAt = Date.now();
 
     // 只在状态从"未标记"变为"已标记"时写日志,避免重复点击刷屏
-    if (!wasPaused && why) log(`检测到用户暂停意图(${why})—— 不再自动恢复`);
+    if (!wasRecent && why) {
+      log(`检测到你点了页面(${why})—— 若随后暂停,按"你主动暂停"处理,不会自动恢复`);
+    }
   }
 
   function onPause() {
@@ -2580,6 +2689,19 @@
     log(`pause 事件 (ended=${v.ended}, hidden=${document.hidden})`);
     if (v.ended) { renderPanel(); return; }
     if (!S.enabled) return;              // 已停用:绝不干预用户的任何操作
+
+    /* ===== 归因:这次暂停是不是用户干的? =====
+     * 判据:视频本来在播 + 用户刚刚点过页面/按过空格(见 markUserPaused)。
+     * 命中即置**持久标记**,并且**在这里就返回** —— 不进入后面的自动恢复逻辑。 */
+    if (isUserPauseIntent(Date.now())) {
+      setUserPauseHold(Date.now());
+      renderPanel();
+      return;
+    }
+
+    /* 持久标记已置 → 什么都不做。
+     * 这一条是 v2.6 的关键:以前这里没有它,于是站点或延时回调会把你按下的暂停再抢回去。 */
+    if (!canAutoResume(Date.now())) { renderPanel(); return; }
 
     /* 次数上限:否则站点若频繁暂停会变成无限重试刷屏。
      * 这个计数同时是"站点是否在主动暂停"的证据。 */
@@ -2593,9 +2715,8 @@
     }
 
     setTimeout(() => {
-      // 延迟执行时必须重新检查状态 —— 期间可能已被停用、或用户已接管
-      if (!S.enabled) return;
-      if (userPaused) return;            // 用户自己暂停 → 尊重用户
+      // 延迟执行时必须**重新问一遍** —— 期间可能已被停用、或用户接手了
+      if (!canAutoResume(Date.now())) return;
       const el = S.video;
       if (el && el.paused && !el.ended) {
         S.resumeAttempts++;
@@ -2623,11 +2744,18 @@
     if (!v) return;
     if (!S.enabled) return;          // 已停用:绝不自动起播(用户可能故意暂停)
 
+    /* ===== 用户手动暂停 → 绝不自动起播(v2.6 补上的关键闸门)=====
+     * 真机日志实锤:用户暂停后,日志写着"不再自动恢复",可视频在几秒内又走完了剩下的时长 ——
+     * 因为**看门狗每秒调用的这个函数压根不看用户暂停标记**,发现暂停就 doPlay(),
+     * 于是用户的暂停在 1 秒内被抢回去。
+     * 现在统一走 canAutoResume():停用 / 用户持久暂停 / 归因窗口内,一律不自动起播。 */
+    if (!canAutoResume(Date.now())) return;
+
     /* 曾经这里还有 `|| S.advanceDone` 的短路,是个逻辑错误:
      * advanceDone 表达的是"本节点的推进流程已结束"(用于防止无限跳集),
      * 与"视频要不要播放"无关。把它当成起播闸门会导致:
      * 停用期间用户手动暂停 → 重新开启 → advanceDone 仍为 true → 永不恢复播放。
-     * 真正该管的只有 S.enabled。 */
+     * 真正该管的只有 S.enabled(以及上面那两条"用户在按暂停")。 */
     if (v.ended) return;             // 已播完的节点交给推进流程处理
 
     // 已经播起来了 → 清空计数
@@ -2983,6 +3111,10 @@
     S.advanceDone = true;               // 本节点的处理到此为止
     log(`跳过已看完的节点(第 ${S.skips} 次): ${reason}`);
     log(`  节点 id=${currentLessonId()}`);
+    /* 上一行在播放器 frame 里**永远是"(未知)"** —— 那个 frame 的 URL 里没有 chapterId。
+     * 而排障时最需要的就是"到底是哪一节",因此再补一行沿祖先链取到的真实节点键。
+     * (真实日志里出现过 `节点 id=(未知)`,等于把最有用的信息丢了。) */
+    log(`  节点键=${currentNodeKey()}`);
 
     // 用一个短延时再推进,避免与站点自身的"自动跳转"抢时序
     setTimeout(() => advanceToNext(true, 'completed'), CONFIG.guardWaitMs);
@@ -3478,23 +3610,24 @@
    *    - 重新启用:视频和监听都还在,需要的是**唤醒**(重启看门狗 + 立即起播)。
    */
   function start() {
-    /* 清掉可能残留的"用户暂停意图" —— 用户重新开启程序,就是要它开始工作。
+    /* 清掉可能残留的"用户暂停"状态 —— 用户重新开启程序,就是要它开始工作,
+     * 其中也包括解除"按你的暂停停住"(否则开了一次却永远不动)。
      *
-     * 顺序很关键:先清,再唤醒。若反过来,唤醒时因 userPaused 仍为 true 而
+     * 顺序很关键:先清,再唤醒。若反过来,唤醒时因用户暂停标记仍为 true 而
      * 拒绝恢复,就会表现为"开启后不自动播放"(实测反馈过这个 bug)。
-     * 另外"点开关按钮"本身也是一次 pointerdown,可能刚刚又把意图标上,
+     * 另外"点开关按钮"本身也是一次 pointerdown,可能刚刚又把归因时刻标上,
      * 因此这里无条件清除,不依赖过滤器的正确性。 */
     clearUserPaused();
 
     if (S.video && S.video.isConnected) {
       /* 路径 B:视频元素仍在文档里 → 唤醒。
        * 必须同时做三件事:
-       *   1. 清除暂停意图(否则 ensureStarted 会被它挡住);
+       *   1. 清除暂停状态(否则 ensureStarted 会被它挡住);
        *   2. 重新挂监听(stop() 时解绑过,否则收不到 ended/pause 事件);
        *   3. 重启看门狗并立即尝试起播 —— 只挂监听不重启看门狗的话,
        *      视频会一直停在暂停位置(实测反馈过这个 bug)。 */
       const v = S.video;
-      log(`开关已开启:唤醒已绑定的视频(paused=${v.paused} currentTime=${fmt(v.currentTime)} 意图已清=${!userPaused})`);
+      log(`开关已开启:唤醒已绑定的视频(paused=${v.paused} currentTime=${fmt(v.currentTime)} 暂停状态已清=${!S.userPausedHold})`);
       if (S.boundToVideo !== S.video) {
         bind(S.video);               // 重新挂监听(S.video 不变,走 rebind 分支)
       }
@@ -3518,10 +3651,12 @@
     waitForVideo();
   }
 
-  /** 清除"用户暂停意图"。 */
+  /** 清除"用户暂停"意图:归因时刻与持久标记一起清。
+   *  调用场景都是"上下文变了,旧意图不再适用":停用程序、重新开启、绑定新视频。 */
   function clearUserPaused() {
-    userPaused = false;
-    clearTimeout(userPausedTimer);
+    S.userPausedAt = 0;
+    S.userPausedHold = false;
+    S.pausedHoldLogged = false;
   }
 
   /** 彻底停手:清掉所有定时器与观察者,并**解绑视频事件**。
@@ -3591,11 +3726,18 @@
     renderPanel();
     log('等待视频元素出现…');
 
+    let iv = null;                        // 兜底轮询句柄(两条捕获路径共用,见下)
     const mo = new MutationObserver(() => {
       if (!S.enabled) { mo.disconnect(); return; }
       const found = findVideo();
       if (found) {
         mo.disconnect();
+        /* v2.6:这里必须**连兜底轮询一起停掉**。
+         * 真实日志:同一个视频先被 MutationObserver 捕获,0.5 秒后又被轮询"捕获"一次,
+         * 于是每个节点都打两行"捕获到视频"、白跑一遍 findVideo + bind。
+         * 原因是这条路径只 disconnect 了自己,没管轮询和 S.waiter。 */
+        if (iv) clearInterval(iv);
+        S.waiter = null;
         log('MutationObserver 捕获到视频');
         bind(found);
       }
@@ -3603,6 +3745,9 @@
     mo.observe(document.documentElement, { childList: true, subtree: true });
 
     /* 兜底轮询:某些播放器不产生 DOM 变更(例如早已存在但被隐藏)
+     *
+     * 句柄用上面那个 `let iv`,因为 MutationObserver 那条路径也要能把它停掉
+     * (两条路径捕获的是同一个视频,谁先命中都该把另一条收掉)。
      *
      * 两处 v2.5 的收敛(都是被真机日志逼出来的):
      *   ① 空壳 frame 降频:实测同一页面有 **6 个 about:blank 子 frame**,
@@ -3620,7 +3765,7 @@
       try { return !isPlayerFrame && /^about:blank/.test(location.href); } catch { return false; }
     })();
 
-    const iv = setInterval(() => {
+    iv = setInterval(() => {
       if (!S.enabled) { clearInterval(iv); mo.disconnect(); S.waiter = null; return; }
       tries++;
       if (halfRate && tries % 2 === 0) return;   // 空壳 frame:隔一次才检查
@@ -3634,7 +3779,6 @@
         bind(found);
         return;
       }
-
       const waitedMs = Date.now() - waitStartedAt;
 
       /* ===== 非视频节点的接管处理 =====

@@ -273,7 +273,12 @@ console.log('\n=== 10. 停用必须"彻底"(真实事故:停用后仍抢回播�
   const enabledChecks = (SRC.match(/if \(!S\.enabled\) return;/g) || []).length;
   check('延迟回调普遍复查 enabled(≥3 处)', enabledChecks >= 3, '实际 ' + enabledChecks + ' 处');
 
-  check('自动恢复尊重用户暂停意图', SRC.includes('if (userPaused) return;'));
+  /* v2.6 起这条改为"所有自动恢复路径都必须过唯一判据" ——
+   * 旧写法 `SRC.includes('if (userPaused) return;')` 只证明**某一处**记得检查,
+   * 而真机事故恰恰是另一处(看门狗)忘了。详见第 24 节。 */
+  check('自动恢复尊重用户暂停意图(走唯一判据)',
+        SRC.includes('function canAutoResume(now)') &&
+        /function ensureStarted[\s\S]{0,1500}?canAutoResume\(Date\.now\(\)\)/.test(SRC));
   check('存在用户暂停意图检测', SRC.includes('function markUserPaused'));
   check('自动起播受 enabled 约束',
         /function ensureStarted[\s\S]{0,300}?!S\.enabled/.test(SRC),
@@ -304,7 +309,11 @@ console.log('\n=== 11. 用户意图检测必须唯一且不误伤面板操作 ==
   check('markUserPaused 接收事件参数',
         /function markUserPaused\(why, ev\)/.test(SRC));
   check('重复标记不重复写日志',
-        SRC.includes('if (!wasPaused && why) log('));
+        /if \(!wasRecent && why\) \{[\s\S]{0,300}?log\(`检测到你点了页面/.test(SRC),
+        '每次点击都写一行 → 多 frame 叠加会刷屏');
+  check('点页面只记"归因时刻",不直接决定行为(v2.6)',
+        /S\.userPausedAt = Date\.now\(\)/.test(SRC),
+        '旧写法把"用户点了"直接当成"要暂停",无法与站点自己的暂停区分');
   check('stop() 会清除残留的暂停意图', /function stop\(\)[\s\S]{0,2000}?clearUserPaused\(\)/.test(SRC));
 }
 
@@ -514,7 +523,7 @@ console.log('\n=== 17. 播放器 frame 被卸载后,流程必须由顶层 frame 
   check('存在跨 frame 交接标记', SRC.includes("ADVANCE_KEY = '__dsh_last_advance__'"));
   check('推进后写入标记', /advanceToNext[\s\S]{0,3000}?noteAdvance\(\)/.test(SRC),
         '未写标记 → 原实例被卸载后流程断掉');
-  check('等待视频时会读标记', /function waitForVideo[\s\S]{0,2600}?readAdvance\(\)/.test(SRC),
+  check('等待视频时会读标记', /function waitForVideo[\s\S]{0,4200}?readAdvance\(\)/.test(SRC),
         '未读标记 → 顶层 frame 只会干等');
   check('无视频且有推进标记时跳过',
         /const adv = readAdvance\(\)[\s\S]{0,900}?skipNonVideoNode\(\)/.test(SRC),
@@ -863,6 +872,65 @@ console.log('\n=== 23. v2.5:真机日志暴露的五个问题(逐条回归) ==='
 
   /* ---- 版本号 ---- */
   check('版本号已同步且不低于 v2.5', verOk('2.5'),
+        `代码 v${CODE_VER} / manifest ${MF_VER}`);
+}
+
+console.log('\n=== 24. v2.6:用户手动暂停必须一直被尊重(方案 A) ===');
+{
+  /* 真机日志:16:58:37 打印"检测到用户暂停意图 —— 不再自动恢复",
+   * 16:58:41 视频却已经走到 8:50 的末尾 —— 暂停若真生效,它不可能自己走完。
+   * 根因是**同一个条件抄在两处、其中一处忘了写**:
+   *   onPause 的延时回调看了用户暂停标记,而看门狗每秒调用的 ensureStarted() 没看。
+   * 修法不只是"补上那一处",而是把判断收成**唯一一个** canAutoResume()。 */
+
+  check('存在唯一的"能不能自动恢复"判据', SRC.includes('function canAutoResume(now)'));
+  check('三个必要条件都在里面(停用/用户暂停/归因窗口内)',
+        /function canAutoResume[\s\S]{0,500}?!S\.enabled[\s\S]{0,200}?S\.userPausedHold[\s\S]{0,200}?isUserPauseIntent/,
+        '漏掉任一条件 → 又会出现"某条路径把用户暂停抢回去"');
+
+  /* 关键:看门狗那条路径必须真的问了它 —— 这正是 v2.5 漏掉的地方 */
+  check('看门狗 ensureStarted 走同一判据',
+        /function ensureStarted[\s\S]{0,1500}?if \(!canAutoResume\(Date\.now\(\)\)\) return;/.test(SRC),
+        '看门狗不遵守用户暂停 → 用户按下暂停 1 秒内被抢回去(真机事故)');
+  check('暂停后的延时恢复也走同一判据',
+        /function onPause[\s\S]{0,2500}?if \(!canAutoResume\(Date\.now\(\)\)\) return;/.test(SRC));
+  /* 反向:不许再出现各自为政的裸判断 */
+  check('不再有各自为政的裸判断',
+        !/if \(userPaused\) return;/.test(SRC) && !/\buserPausedTimer\b/.test(SRC),
+        '旧的 5 秒过期标记若还在 → 承诺依然只成立 5 秒');
+
+  check('用户暂停是**持久**标记(不设时限)',
+        /userPausedHold: false/.test(SRC) && SRC.includes('USER_PAUSED'),
+        '缺少持久标记 → 只能做到"让路 5 秒"');
+  check('置位/解除各只有一个函数',
+        SRC.includes('function setUserPauseHold(now)') && SRC.includes('function clearUserPauseHold(why)'));
+  check('playing 事件是解除口',
+        /function onPlaying[\s\S]{0,300}?clearUserPauseHold\('playing'\)/.test(SRC),
+        '只在别处解除 → 用户点播放器继续后自动化不恢复');
+  check('绑定新视频与开关都会清掉暂停状态',
+        /function clearUserPaused[\s\S]{0,300}?S\.userPausedHold = false/.test(SRC),
+        '清不干净 → 换节点或重开开关后永远不动');
+  check('归因窗口常量存在且不超过 3 秒',
+        (() => { const m = /userPauseAttribMs:\s*(\d+)/.exec(SRC); return m && Number(m[1]) <= 3000; })(),
+        '窗口太长 → 站点自己的暂停也会被算到用户头上,自动化整体失效');
+
+  /* 面板必须说清"为什么不动、怎么继续" */
+  check('面板状态文案是"按你的暂停停住"', SRC.includes("USER_PAUSED: '按你的暂停停住'"));
+  check('该状态归入"需要你注意"的颜色组',
+        /warnStates = \[[^\]]*'USER_PAUSED'/.test(SRC),
+        '按正常绿色显示 → 用户以为在跑,其实停着');
+  check('常用区直接给出继续方法', SRC.includes('已按你的暂停停住 —— 点播放器继续'));
+
+  /* 顺手修掉的两个小问题 */
+  check('跳过日志补上沿祖先链取到的节点键',
+        SRC.includes('节点键=${currentNodeKey()}'),
+        '播放器 frame 里 currentLessonId() 永远是"(未知)",排障时最需要的信息恰好为空');
+  check('视频捕获后两条路径互相关停(不再重复捕获)',
+        /MutationObserver 捕获到视频[\s\S]{0,400}?bind\(found\)/.test(SRC) &&
+        /if \(iv\) clearInterval\(iv\)/.test(SRC),
+        'MutationObserver 只管自己 → 轮询 0.5 秒后又"捕获"一次,白跑一遍并多打一行日志');
+
+  check('版本号已同步且不低于 v2.6', verOk('2.6'),
         `代码 v${CODE_VER} / manifest ${MF_VER}`);
 }
 
