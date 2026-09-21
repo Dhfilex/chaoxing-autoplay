@@ -69,6 +69,11 @@ const SUITES = [
     what: '原文抽取 applyMute:三态语义、未选择时零写入、写后校验、异常与存储故障容错',
   },
   {
+    name: '开关跨 frame 同步(v2.5)',
+    path: 'tools/test-switch-sync.mjs',
+    what: '存储变化解析、幂等同步、只认开关这一个键;回放"关掉开关其它 frame 还在动手"的事故',
+  },
+  {
     name: 'content.js 结构不变量',
     path: 'tools/test-content-structure.mjs',
     what: '关键赋值未丢失、渲染永不抛出、开关默认值、面板 UI、渲染变量声明',

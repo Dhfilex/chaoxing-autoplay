@@ -519,8 +519,10 @@ console.log('\n=== 17. 播放器 frame 被卸载后,流程必须由顶层 frame 
   check('无视频且有推进标记时跳过',
         /const adv = readAdvance\(\)[\s\S]{0,900}?skipNonVideoNode\(\)/.test(SRC),
         '读到标记却不跳过');
-  check('给视频留出加载余地(6 秒)', SRC.includes('if (tries === 12)'),
-        '判定过早 → 视频加载慢时会误跳');
+  check('给视频留出加载余地(按真实毫秒,不再绑死轮询次数)',
+        SRC.includes('nonVideoWaitMs: 6000') &&
+        /waitedMs >= CONFIG\.nonVideoWaitMs/.test(SRC),
+        '用 tries === 12 这类写法 → 一改轮询频率,"6 秒"就静默变成别的值');
   check('找到视频后清除标记', /轮询捕获到视频[\s\S]{0,200}?clearAdvance\(\)/.test(SRC));
   check('播放确认后也清标记', /function onPlaying[\s\S]{0,800}?clearAdvance\(\)/.test(SRC));
   check('标记会过期(避免历史标记误触发)',
@@ -786,6 +788,81 @@ console.log('\n=== 22. v2.4:静音选择模块(新增功能,三态 + 不越权) 
         '关掉自动化却改变声音 → 与"停用不暂停视频"的约定冲突');
 
   check('版本号已同步且不低于 v2.4', verOk('2.4'),
+        `代码 v${CODE_VER} / manifest ${MF_VER}`);
+}
+
+console.log('\n=== 23. v2.5:真机日志暴露的五个问题(逐条回归) ===');
+{
+  /* 全部来自一份真实的 11 分钟运行日志(2026-09),不是假想场景。
+   * 该日志的结论是:播放本身没问题(2x 全程生效、14:45 的视频 447 秒播完),
+   * 问题全部集中在"视频播完之后"和"关掉开关之后"。 */
+
+  /* ---- 问题 1:关掉开关管不住其它 frame ---- */
+  check('存在存储变化监听(开关跨 frame 同步)', SRC.includes('chrome.storage.onChanged.addListener'),
+        '关掉开关后其它 frame 继续动手 —— 真机日志里就是这一幕');
+  check('只响应开关这一个键的变化',
+        /function readEnabledFromChange[\s\S]{0,400}?changes\[STORAGE_KEY_ENABLED\]/.test(SRC),
+        '任何存储变化都当成开关变化 → 会把面板偏好也误当开关');
+  check('非布尔值一律按"关闭"处理(失败即安全)',
+        /function readEnabledFromChange[\s\S]{0,500}?return c\.newValue === true/.test(SRC));
+  check('同步是幂等的(不会无限回环)',
+        /function applyExternalEnabled[\s\S]{0,300}?if \(S\.enabled === want\) return false/.test(SRC),
+        '缺少幂等闸门 → setEnabled 写存储又触发 onChanged,可能来回震荡');
+  check('同步走的是同一个 setEnabled(不另起一套逻辑)',
+        /function applyExternalEnabled[\s\S]{0,400}?setEnabled\(want\)/.test(SRC));
+
+  /* ---- 问题 2:找不到"下一节"时要说清原因并给出出口 ---- */
+  check('找不到按钮时先判断"本节还有未完成任务点"',
+        /if \(!found\)[\s\S]{0,2500}?isTaskBlocked\(\)/.test(SRC),
+        '笼统报"找不到按钮" → 用户不知道是站点在拦他');
+  check('确认被任务拦住后走 enterTaskBlocked(带通知与入口)',
+        /if \(taskBlocked\)[\s\S]{0,500}?enterTaskBlocked\(/.test(SRC),
+        '不进"被任务拦住"流程 → 面板不给橙色提示、不发通知、没有入口');
+  check('提示文案点明"站点的正常拦截,不是故障"',
+        SRC.includes('属于站点的正常拦截(不是故障)'));
+
+  /* ---- 问题 3:日志刷屏把历史冲掉 ---- */
+  check('"判定为跳过"的日志按节点去重',
+        SRC.includes('skipLoggedNode') &&
+        /if \(S\.skipLoggedNode !== nodeKey\)[\s\S]{0,400}?log\(`当前节点不是视频/.test(SRC),
+        '每个 tick 每个 frame 都打三行 → 240 条的持久日志被瞬间冲光');
+  check('换节点时允许重新记一次',
+        /S\.skipLoggedNode = ''/.test(SRC));
+  check('记账(noteSkippedUnfinished)不被日志去重连带跳过',
+        /if \(!markedDone\) noteSkippedUnfinished\(cur, adv\);[\s\S]{0,900}?skipLoggedNode/.test(SRC),
+        '把记账一起跳过 → "已跳过的未完成节"会漏计');
+
+  /* ---- 问题 4:失败要还锁 + 有界重试 ---- */
+  check('找不到按钮时先释放跨 frame 锁',
+        /* 窗口要放宽:这个分支开头有一段说明"为什么不能立刻判死刑"的长注释,
+         * 用 400 字符窗口会误报(第一版就是这么挂的)。 */
+        /if \(!found\) \{[\s\S]{0,1600}?releaseSkipLock\(\)/.test(SRC),
+        '不还锁 → 别的 frame 要等 8 秒 TTL 才敢重试(真机日志里就是这个节奏)');
+  check('存在有界重试梯度', SRC.includes('advanceRetryMs: [3000, 8000, 20000]'));
+  check('重试有上限(不会无限重试)',
+        /const tries = \(S\.advanceRetries = \(S\.advanceRetries \|\| 0\) \+ 1\)[\s\S]{0,200}?if \(tries <= delays\.length\)/.test(SRC));
+  check('点击成功或绑定新视频后重置重试计数',
+        /S\.advanceRetries = 0;/.test(SRC) && (SRC.match(/S\.advanceRetries = 0;/g) || []).length >= 2);
+  check('停用时会撤销待执行的重试',
+        /function stop\(\)[\s\S]{0,900}?clearTimeout\(S\.advanceTimer\)/.test(SRC),
+        '关掉开关后重试照样会把页面点走');
+  check('绑定新视频时也会撤销待执行的重试',
+        /function bind\(v\)[\s\S]{0,1500}?clearTimeout\(S\.advanceTimer\)/.test(SRC),
+        '新视频都绑上了还去点下一节 → 把刚加载的这一节点走');
+
+  /* ---- 问题 5:空壳 frame 降频 + 重复提示收敛 ---- */
+  check('空壳 about:blank frame 轮询降频',
+        /const halfRate = \(\(\) => \{[\s\S]{0,200}?about:blank[\s\S]{0,200}?\}\)\(\)/.test(SRC) &&
+        /if \(halfRate && tries % 2 === 0\) return;/.test(SRC),
+        '6 个空壳 frame 各跑 500ms 轮询几小时 → 白烧 CPU');
+  check('长轮询提示整场只提示一次',
+        /if \(!longWaitLogged && waitedMs >= CONFIG\.longWaitNoticeMs\)/.test(SRC),
+        '每 2 分钟一条 → 在空壳 frame 上会把日志刷满');
+  check('提示间隔常量存在且 ≥ 10 分钟',
+        /longWaitNoticeMs: \d+ \* 60 \* 1000/.test(SRC));
+
+  /* ---- 版本号 ---- */
+  check('版本号已同步且不低于 v2.5', verOk('2.5'),
         `代码 v${CODE_VER} / manifest ${MF_VER}`);
 }
 

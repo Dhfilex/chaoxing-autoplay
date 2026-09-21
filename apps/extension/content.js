@@ -37,7 +37,7 @@
    * 的情况,而旧代码的日志与新代码相似,极难分辨,白白浪费了数轮排查。
    * 因此:面板标题与启动日志都显示版本号 —— 用户看一眼就知道挂的是哪一版。
    *   改代码时**请同步上调这个数字**。 */
-  const EXT_VERSION = 'v2.4';
+  const EXT_VERSION = 'v2.5';
   const IGNORED_FRAME_IDS = new Set([
     'reportFrame', 'popFrameId', 'hidePopFrameId', 'voteIframe', 'mindmap', 'ueditor_0',
   ]);
@@ -81,6 +81,24 @@
     skipMinPosition: 0.98,  // 位置判据:播放位置 >= 时长 * 该比例才算"看完"
     maxConsecutiveSkips: 15,// 连续跳过上限:超过则停止并报警(防误判导致狂翻页)
 
+    /* ---- "下一节"按钮找不到时的重试节奏(v2.5)----
+     * 真实日志:视频播完后 3 秒去点"下一节",那一刻站点正在切视图,按钮确实不可见;
+     * v2.4 却直接"一次性终止",整场自动化就此停住,而面板只丢下一句
+     * "请把上面这行发给开发者" —— 既没说清原因,也没给出口。
+     * 这三档延迟分别覆盖三种典型等待:换视图、渲染、站点自己的跳转。 */
+    advanceRetryMs: [3000, 8000, 20000],
+
+    /* 进入"等待视频"后,多久才允许判"本节点不是视频"(毫秒)。
+     * 原实现写成 `tries === 12`(500ms × 12),把时间与轮询频率绑死;
+     * 一旦为了省电调整轮询频率,判定时间就会**悄悄跟着变**(v2.5 踩到过)。
+     * 改成按**真实毫秒**判断,频率怎么调都不影响语义。 */
+    nonVideoWaitMs: 6000,
+
+    /* 空壳 frame 的"仍在等待视频"提示间隔:20 分钟。
+     * 原来 2 分钟一次,而真机里同一页面有 6 个 about:blank 子 frame
+     * 各跑一份、一跑就是几小时 → 日志被这些重复提示刷满。 */
+    longWaitNoticeMs: 20 * 60 * 1000,
+
     /* ---- 倍速策略 ---- */
     // 允许的最高倍速。真机实测超星上限为 2;内核只会从真实档位里取值,
     // 因此这个值只是"天花板",不会凭空造出播放器不支持的档位。
@@ -113,9 +131,12 @@
     nodeStartedAt: 0,       // 当前学习节点的计时起点(见 nodeAgeMs)
     nodeHref: '',           // 上一次见到的 URL(用变化来识别"站内换了节点")
     graceLogged: false,     // 观察期原因是否已记过一次(防刷屏)
+    skipLoggedNode: '',     // "判定为跳过"的日志已经为哪个节点记过(同一节点只解释一次)
     subtreeVideoAt: 0,      // 子树视频扫描缓存的时间戳
     subtreeVideoOk: false,  // 子树视频扫描缓存的结果
     skipTimer: null,        // 已排定但尚未执行的"跳过非视频节点"定时器(必须可撤销!)
+    advanceRetries: 0,      // "找不到下一节按钮"已重试几次(v2.5,见 advanceRetryMs)
+    advanceTimer: null,     // 重试用的定时器(必须在停用/绑定新视频时撤销)
 
     /* ---- v2.4 静音选择 ----
      * null 是一个**有意义**的取值,表示"用户从未选过"。
@@ -259,6 +280,7 @@
       S.nodeHref = href;
       S.nodeStartedAt = Date.now();
       S.graceLogged = false;          // 新节点:观察期日志允许再记一次
+      S.skipLoggedNode = '';          // 新节点:"判定为跳过"的日志允许再记一次
     }
     /* 兜底同理:算不出基准时返回 0(即"刚进入观察期")。
      * 方向是安全的 —— 宁可多等,不可误跳。 */
@@ -559,9 +581,26 @@
      *   这一点必须让用户知道,因此下面会记录跳过清单。 */
     S.whyNoContinueLogged = false;
     if (!markedDone) noteSkippedUnfinished(cur, adv);
-    log(`当前节点不是视频 → 跳过(观察期 ${Math.round(nodeAgeMs())}ms 内全树均无视频)`);
-    if (cur && cur.evidence) log(`  该节状态: ${cur.evidence}`);
-    log(`  视频证据: ${videoDiagText()}`);
+
+    /* ===== 这三行日志按**节点**去重(治刷屏,v2.5)=====
+     * 真实日志灾难:同一个节点上,5 个 frame 各按 500ms 节奏打这三行,
+     * 十几秒就刷了几百行;而持久日志上限只有 PLOG_MAX = 240 条 ——
+     * 结果是**把有用的历史整段冲掉**:用户贴来的一屏日志里,
+     * 只剩这段刷屏,视频绑定、倍速、播完这些关键行全都看不到了。
+     *
+     * 更荒唐的是:这些行绝大多数对应的是"其实什么都没做" ——
+     * 真正决定动不动手的去重与跨 frame 锁在 skipNonVideoNode() 里,
+     * 多数时候直接 return。所以**日志必须跟着"动作"走,而不是跟着 tick 走**。
+     *
+     * 注意 noteSkippedUnfinished 放在去重之外:它自带按 id 去重,
+     * 与日志去重是两件事,不能一起被跳过。 */
+    const nodeKey = currentNodeKey();
+    if (S.skipLoggedNode !== nodeKey) {
+      S.skipLoggedNode = nodeKey;
+      log(`当前节点不是视频 → 跳过(观察期 ${Math.round(nodeAgeMs())}ms 内全树均无视频)`);
+      if (cur && cur.evidence) log(`  该节状态: ${cur.evidence}`);
+      log(`  视频证据: ${videoDiagText()}`);
+    }
     clearAdvance();
     skipNonVideoNode();
   }
@@ -1720,18 +1759,66 @@
 
     const found = findNextButton();
     if (!found) {
-      // 一次性终止:不再重试,避免刷屏;面板保留现场供排查
+      /* ===== 找不到可见的"下一节":先别急着判死刑(v2.5)===
+       * 真实日志:视频播完后 3 秒去点按钮,那一刻站点正在换视图 → 按钮确实不可见;
+       * v2.4 直接钻进"一次性终止",整场自动化就此停住,面板只有一句
+       * "若是最后一节则属正常;否则请把上面这行发给开发者" —— 用户完全无从下手。
+       *
+       * 现在分三步:
+       *   ① 短重试:可能只是还没渲染出来(3s → 8s → 20s);
+       *   ② 仍找不到 + 本节还有未完成任务点 → 走"被任务拦住"流程:
+       *      橙色提示 + 系统通知 + 一键打开任务页,把**真正的原因**说清楚;
+       *   ③ 其余情况才按"找不到按钮"报告。 */
+
+      /* 每次失败都要把跨 frame 锁还回去 —— 否则别的 frame 必须等 TTL(8 秒)
+       * 过期才敢重试:真机日志里正是这个 8 秒节奏,白烧三次才触发熔断。 */
+      releaseSkipLock();
+
+      const tries = (S.advanceRetries = (S.advanceRetries || 0) + 1);
+      const delays = CONFIG.advanceRetryMs;
+      if (tries <= delays.length) {
+        const waitMs = delays[tries - 1];
+        S.state = 'ADVANCING';
+        log(`暂未找到可见的"下一节"按钮,${Math.round(waitMs / 1000)} 秒后重试` +
+            `(第 ${tries}/${delays.length} 次)`);
+        renderPanel();
+        clearTimeout(S.advanceTimer);
+        S.advanceTimer = setTimeout(() => {
+          S.advanceTimer = null;
+          if (!S.enabled) return;               // 停用后不得再动作
+          advanceToNext(forced, reason);
+        }, waitMs);
+        return;
+      }
+
       S.advanceDone = true;
-      S.state = 'BLOCKED';
       const why = reason === 'nonvideo' ? '(跳过非视频节点时)'
                 : forced ? '(跳过已看完时)' : '';
-      log('跨 frame 均未找到可见的"下一节"按钮' + why);
+      log(`已重试 ${delays.length} 次仍找不到可见的"下一节"按钮` + why);
       log('  各层候选数: ' + diagnoseFrames());
-      log('  若是最后一节则属正常;否则请把上面这行发给开发者');
+
+      /* ② 本节仍有未完成任务点 —— 这才是真正的原因,必须说清楚并给出出口。
+       * 站点在"视频看完但还有任务点"时会把页面切到任务视图,并隐藏"下一节";
+       * 这是站点的正常拦截,不是我们的故障。 */
+      let taskBlocked = false;
+      try { taskBlocked = isTaskBlocked(); } catch { taskBlocked = false; }
+      if (taskBlocked) {
+        log('  原因判定:本节仍有未完成任务点,站点已把页面切到任务视图并隐藏了"下一节"');
+        log('           属于站点的正常拦截(不是故障);请完成该任务点后继续');
+        enterTaskBlocked('播完/跳过时找不到"下一节",且本节仍有未完成任务点', 'video');
+        return;
+      }
+
+      S.state = 'BLOCKED';
+      log('  若这确实是最后一节则属正常;否则请手动点一次"下一节",');
+      log('  并把上面那行"各层候选数"发给开发者(它能直接看出按钮在哪一层、是否可见)');
       renderPanel();
       return;
     }
 
+    S.advanceRetries = 0;                 // 点成功 → 重试计数归零
+    clearTimeout(S.advanceTimer);
+    S.advanceTimer = null;
     S.advances++;
     S.advanceDone = true;
     S.state = 'ADVANCED';
@@ -2334,6 +2421,11 @@
     cancelPendingSkip('本 frame 已绑定到视频');
     noteVideoBeat('绑定视频');
     releaseSkipLock();            // 本节点不再有跳过动作在飞,把锁还回去
+    /* 已排定的"重试点下一节"也要撤销:新视频都绑上了,再点就把这一节点走了。
+     * 重试计数同时归零 —— 那是**上一个节点**的失败记录,不该带到新视频上。 */
+    clearTimeout(S.advanceTimer);
+    S.advanceTimer = null;
+    S.advanceRetries = 0;
 
     S.video = v;
     S.stalls = 0;
@@ -3142,6 +3234,53 @@
     renderPanel();
   }
 
+  /* ==================== 开关必须"一处关闭,处处关闭" ====================
+   * 真实故障(2026-09 用户日志):
+   *   ```
+   *   16:42:58 [video]      开关已关闭:停止所有自动化,并保持关闭直到再次手动开启
+   *   16:42:59 [index.html] 当前节点不是视频 → 跳过(…)      ← 其它 frame 还在动手
+   *   16:42:59 [blank]      跳过非视频节点(累计 1 次…)      ← 真的把页面点走了
+   *   ```
+   *
+   * 根因:`S.enabled` 只是**本 frame 内存里的一个布尔值**。点开关的那个 frame
+   * 把新状态写进了 `chrome.storage.local`,但**没有任何 frame 监听存储变化** ——
+   * 其它 frame 内存里仍然是 true,于是继续工作。
+   *
+   * 为什么"恰好 1 秒后才开始动":被关闭的那个 frame 同时停掉了看门狗,
+   * "本标签页有视频"心跳 2.5 秒后过期,别的 frame 的三道闸门随即放行 ——
+   * 时间点严丝合缝,这也是这条因果链的直接证据。
+   *
+   * 修法:监听 `chrome.storage.local`,开关一变就在每个 frame 本地跟随启停。
+   * 不会形成回环:`setEnabled` 开头就有 `if (S.enabled === on) return` 的幂等闸门。
+   */
+  function readEnabledFromChange(changes) {
+    if (!changes || typeof changes !== 'object') return undefined;
+    const c = changes[STORAGE_KEY_ENABLED];
+    if (!c || !('newValue' in c)) return undefined;    // 不是开关的变化 → 不关心
+    return c.newValue === true;    // 只认布尔 true,其余一律按"关闭"(失败即安全)
+  }
+
+  /** 把外部(别的 frame / popup)对开关的改动应用到本 frame。
+   *  返回"是否真的发生了变化" —— 便于日志与测试。 */
+  function applyExternalEnabled(on, from) {
+    const want = on === true;
+    if (S.enabled === want) return false;              // 幂等:值没变就什么都不做
+    log(`开关被其它页面改动:${want ? '开启' : '关闭'}(${from || '存储变化'}) —— 本 frame 同步跟随`);
+    setEnabled(want);
+    return true;
+  }
+
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local') return;
+        const on = readEnabledFromChange(changes);
+        if (on === undefined) return;
+        applyExternalEnabled(on, 'chrome.storage.onChanged');
+      });
+    }
+  } catch { /* 存储 API 不可用时忽略:此时退化为"只有点开关的 frame 会停" */ }
+
   /* ==================== 与 popup / background 的通信 ====================
    * 扩展面板(popup)上的"开始/停止"按钮通过 background 转发到这里。
    * 必须与面板上的开关共用 setEnabled(),否则两处状态会不一致
@@ -3403,6 +3542,10 @@
      * 否则关闭开关后 800ms 它照样会把页面点走(与"停用后仍自动播放"同类的事故)。 */
     try { clearTimeout(S.skipTimer); } catch { /* 忽略 */ }
     S.skipTimer = null;
+    /* 同理:已排定的"重试点下一节"也要撤销,否则关掉开关后它还会去点。 */
+    try { clearTimeout(S.advanceTimer); } catch { /* 忽略 */ }
+    S.advanceTimer = null;
+    S.advanceRetries = 0;
     releaseSkipLock();
     S.watchdog = null;
     S.guardTimer = null;
@@ -3459,11 +3602,29 @@
     });
     mo.observe(document.documentElement, { childList: true, subtree: true });
 
-    // 兜底轮询:某些播放器不产生 DOM 变更(例如早已存在但被隐藏)
+    /* 兜底轮询:某些播放器不产生 DOM 变更(例如早已存在但被隐藏)
+     *
+     * 两处 v2.5 的收敛(都是被真机日志逼出来的):
+     *   ① 空壳 frame 降频:实测同一页面有 **6 个 about:blank 子 frame**,
+     *      每个都 500ms 轮询一次、一跑就是几小时 —— 白白烧 CPU。
+     *      它们只可能在站点注入模块之后才有视频,因此隔一个 tick 才真正检查一次
+     *      (实际 1 秒),行为不变、开销减半。
+     *   ② 判定时间改为**按真实毫秒**:原来写的是 `tries === 12`(500ms × 12),
+     *      把语义和轮询频率绑死了 —— 上面一降频,6 秒就会悄悄变成 12 秒。
+     *      这类"魔法数字绑死频率"的写法,改了频率就会静默变语义,值得单独记一笔。 */
     let tries = 0;
+    const waitStartedAt = Date.now();
+    let nonVideoChecked = false;
+    let longWaitLogged = false;
+    const halfRate = (() => {
+      try { return !isPlayerFrame && /^about:blank/.test(location.href); } catch { return false; }
+    })();
+
     const iv = setInterval(() => {
       if (!S.enabled) { clearInterval(iv); mo.disconnect(); S.waiter = null; return; }
       tries++;
+      if (halfRate && tries % 2 === 0) return;   // 空壳 frame:隔一次才检查
+
       const found = findVideo();
       if (found) {
         clearInterval(iv); mo.disconnect();
@@ -3474,19 +3635,22 @@
         return;
       }
 
+      const waitedMs = Date.now() - waitStartedAt;
+
       /* ===== 非视频节点的接管处理 =====
        * 场景:本 frame 是接管后的顶层 frame,当前节点没有视频。
        * 若"刚刚发生过推进"(readAdvance 有标记),说明站点切换到了一个
        * 非视频节点(测验 / 文档),此时不该干等 —— 应当继续往下跳。
        *
-       * 等 6 秒再跳,是给站点留出"其实有视频但还在加载"的余地。
+       * 等 6 秒(非视频等待下限)再跳,是给站点留出"其实有视频但还在加载"的余地。
        * v2.3 起这里也必须过三道闸门(canConcludeNonVideo):6 秒只是**下限**,
        * 只要子树里、或本标签页的心跳里还有视频,就继续等 ——
        * 否则"视频加载慢"会被当成"非视频节点"(事故根因之一)。 */
-      if (tries === 12) {          // 6 秒
+      if (!nonVideoChecked && waitedMs >= CONFIG.nonVideoWaitMs) {
+        nonVideoChecked = true;
         const adv = readAdvance();
         if (adv && canConcludeNonVideo()) {
-          log('切到新节点后 6 秒内未出现视频 —— 判定为非视频节点(测验/文档)');
+          log(`切到新节点后 ${Math.round(waitedMs / 1000)} 秒内未出现视频 —— 判定为非视频节点(测验/文档)`);
           log('  上一个动作是"推进",因此继续跳过该节点');
           log(`  依据:${videoDiagText()}`);
           clearInterval(iv); mo.disconnect();
@@ -3499,9 +3663,12 @@
         if (adv) logGraceWaitOnce();
       }
 
-      // 长轮询:视频可能稍后才注入,继续等(不再 60 秒就放弃)
-      if (tries > 240 && tries % 240 === 1) {   // 每 2 分钟提示一次
-        log('仍在等待视频出现…若长时间无反应,请查看当前节点是否为测验/文档');
+      /* 长轮询提示:整场只提示一次(v2.5)。
+       * 原来每 2 分钟一条,在空壳 frame 上会持续刷屏(一夜几小时 = 上百条),
+       * 而它要传达的信息看一次就够了 —— 多出来的只会把真正有用的日志挤掉。 */
+      if (!longWaitLogged && waitedMs >= CONFIG.longWaitNoticeMs) {
+        longWaitLogged = true;
+        log('已等待视频超过 20 分钟 —— 若长时间无反应,请查看当前节点是否为测验/文档');
       }
     }, 500);
 
