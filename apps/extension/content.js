@@ -37,7 +37,7 @@
    * 的情况,而旧代码的日志与新代码相似,极难分辨,白白浪费了数轮排查。
    * 因此:面板标题与启动日志都显示版本号 —— 用户看一眼就知道挂的是哪一版。
    *   改代码时**请同步上调这个数字**。 */
-  const EXT_VERSION = 'v2.9';
+  const EXT_VERSION = 'v2.10';
   const IGNORED_FRAME_IDS = new Set([
     'reportFrame', 'popFrameId', 'hidePopFrameId', 'voteIframe', 'mindmap', 'ueditor_0',
   ]);
@@ -139,13 +139,27 @@
      * 所以"一被暂停就立刻重试"比"等看门狗醒来再试"快几十倍。
      * 每次成功恢复都能真正播放一段时间(实测约 10 秒),因此持续重试是有效的。 */
     hiddenResume: true,             // 后台被站点暂停后,是否自动持续重试恢复
-    hiddenResumeBaseMs: 2000,       // 重试间隔基准(≥2 秒,避免 play/pause 高频空转烧 CPU)
+    /* 基础重试间隔(v2.10 从 2000 降到 1000)。
+     * 真机日志里出现过"站点每 5 秒暂停一次"的时段,2 秒的死等意味着每个周期
+     * 只剩 3 秒在播;降到 1 秒把这个损失减半。
+     * 为什么不更低:sub-second 的 play/pause 反复切换既烧 CPU,外观上也更像异常行为;
+     * 而"没进展就翻倍退避"已经能挡住真正的空转(见 nextHiddenResumeDelay)。 */
+    hiddenResumeBaseMs: 1000,       // 重试间隔基准
     hiddenResumeMaxMs: 15000,       // 一直没进展时的退避上限
     hiddenResumeBackoff: 2,         // 无进展时的退避倍数(翻倍:尽快退到上限,别白烧 CPU)
     hiddenResumeLogEvery: 10,       // 每重试多少次记一条日志(防刷屏)
     hiddenNotifyAfterMs: 60000,     // 后台暂停持续多久后发系统通知
     hiddenNotifyEveryMs: 15 * 60 * 1000,  // 通知最短间隔
     hiddenNotifyMax: 3,             // 最多提醒几次(之后不再打扰)
+
+    /* ---- 检测"页面被浏览器冻结"(v2.10)----
+     * 真机日志(2026-09)里出现过 10.5 分钟的完全空白:没有 pause、没有恢复、
+     * 连看门狗的心跳都停了(诊断串显示"心跳=633s前",633 秒正好等于那段空白)。
+     * 那是 Chrome 的后台节能:标签页隐藏超过约 5 分钟且"不发声"就被**冻结**,
+     * 冻结期间定时器与事件全部暂停、视频也不再解码 ——
+     * 也就是说**那段时间任何重试都不可能生效**,而用户只看到"白等了十分钟"。
+     * 阈值取 2 分钟:后台定时器节流最坏也就 1 分钟一次,远超它才是真的被冻住。 */
+    freezeDetectMs: 120000,
 
     /* ---- 倍速策略 ---- */
     // 允许的最高倍速。真机实测超星上限为 2;内核只会从真实档位里取值,
@@ -234,6 +248,8 @@
     hiddenNotifyCount: 0,            // 已发通知次数
     webLockHeld: false,              // 是否持有 Web Lock(降低后台定时器节流)
     webLockRelease: null,            // 释放 Web Lock 用
+    lastWatchAt: 0,                  // 看门狗上一次执行时刻(用于检测"页面被冻结")
+    freezeLoggedAt: 0,               // 上次报告"被冻结"的时刻(防重复)
     blockedByTask: false,   // 是否因"本节有未完成任务"而暂停(面板据此显示说明)
     blockedKind: 'video',   // 'video' = 视频看完但有练习;'nonvideo' = 本节点本身不是视频
     confirmHandled: false,  // 本次推进是否已处理过任务点确认弹窗(防重复处理)
@@ -452,17 +468,25 @@
 
   /** 一句话说清"此刻的视频证据",日志与排障都用它。
    *  v2.7 起心跳那一项会写明**是否计入判据** —— 后台节流时它会显示"同节点,计入",
-   *  一眼就能区分"没有视频"和"有视频但心跳过期了"。 */
+   *  一眼就能区分"没有视频"和"有视频但心跳过期了"。
+   *
+   *  v2.10 修掉一处自相矛盾的写法:原来是
+   *  `心跳=633s前(同节点,计入,不计入)` —— 一句里同时说"计入"和"不计入",
+   *  排障时只会让人更困惑。现在把**节点判断**和**最终结论**分开说清楚。 */
   function videoDiagText() {
     const b = readVideoBeat();
-    const ageS = b ? Math.round((Date.now() - (Number(b.at) || 0)) / 1000) : null;
     let beatText = '无';
     if (b) {
+      const ageS = Math.round((Date.now() - (Number(b.at) || 0)) / 1000);
       let key = '';
       try { key = currentNodeKey(); } catch { key = ''; }
       const sameNode = !!(b.node && key && b.node === key);
-      beatText = `${ageS}s前(${sameNode ? '同节点,计入' : '异节点'}` +
-                 `${videoSeenOnThisNode() ? ',判定为有视频' : ',不计入'})`;
+      const counted = videoSeenOnThisNode();
+      const whys = counted
+        ? (ageS * 1000 < VIDEO_BEAT_STALE_MS ? '刚刚有人看到视频' : '同一节点上出现过视频')
+        : (sameNode ? `同一节点但已超过 ${Math.round(VIDEO_BEAT_TTL_MS / 60000)} 分钟兜底`
+                    : '记录的是别的节点');
+      beatText = `${ageS}s前 → ${counted ? '计入判据' : '不计入'}(${whys})`;
     }
     return `本frame有视频=${hasPlayableVideoNow()} 子树有视频=${subtreeHasVideo()} ` +
            `心跳=${beatText} ` +
@@ -3477,6 +3501,34 @@
       const el = S.video;
       if (!el) return;
       S.duration = el.duration;
+
+      /* ===== 检测"页面被浏览器冻结"(v2.10)=====
+       * 真机日志里出现过 10.5 分钟的完全空白:没有 pause、没有恢复、连心跳都停了
+       * (诊断串显示 `心跳=633s前`,633 秒正好等于那段空白)。
+       * 那是 Chrome 的后台节能 —— 标签页隐藏约 5 分钟且"不发声"就被冻结,
+       * 冻结期间定时器与事件全部暂停、视频也不再解码:
+       * **那段时间里任何重试都不可能生效**,而用户只看到"白等了十分钟"。
+       *
+       * 这里做两件事:① 把它说出来(日志 + 系统通知),别再让用户对着一段空白日志猜;
+       * ② 冻结结束的瞬间把各种计时基准刷新,免得紧接着误报"卡死 600 秒"。 */
+      const nowTs = Date.now();
+      const gap = S.lastWatchAt ? nowTs - S.lastWatchAt : 0;
+      S.lastWatchAt = nowTs;
+      if (gap >= CONFIG.freezeDetectMs) {
+        const mins = Math.round(gap / 60000);
+        if (nowTs - (S.freezeLoggedAt || 0) > 60000) {   // 同一段冻结只报一次
+          S.freezeLoggedAt = nowTs;
+          log(`⚠ 页面被浏览器冻结了约 ${mins} 分钟(后台节能机制)—— 期间不播放、也无法恢复`);
+          log('  想彻底避免:把这个课程页拖成独立窗口放在旁边(不要最小化)');
+          notify('课程页被浏览器冻结了',
+            `约 ${mins} 分钟内无法播放也无法恢复(浏览器后台节能)。` +
+            `建议把这个课程页拖成独立窗口、不要最小化。`);
+        }
+        S.lastTick = nowTs;
+        S.lastTime = el.currentTime;
+        S.hiddenLastTryAt = 0;      // 允许立刻恢复一次
+        S.hiddenDelay = 0;
+      }
 
       /* 定期刷新"本标签页此刻有视频"的心跳(见 noteVideoBeat)。
        * 播放器 frame 里那几层子 frame 看不到 <video>,只能靠这个心跳知道

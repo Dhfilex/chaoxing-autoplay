@@ -672,7 +672,7 @@ console.log('\n=== 21. v2.3:视频节绝不能被误判成"非视频节点"(重�
   check('同一节点的心跳不受时间新鲜度限制', /function videoSeenOnThisNode[\s\S]{0,900}?b\.node === key/.test(SRC));
   check('跨节点的心跳不生效', /function videoSeenOnThisNode[\s\S]{0,900}?return false;\s*\n\s*\}/.test(SRC));
   check('绑上视频即写心跳', /function bind\(v\)[\s\S]{0,1200}?noteVideoBeat\(/.test(SRC));
-  check('看门狗定期刷新心跳', /S\.watchdog = setInterval[\s\S]{0,700}?noteVideoBeat\(/.test(SRC));
+  check('看门狗定期刷新心跳', /S\.watchdog = setInterval[\s\S]{0,3000}?noteVideoBeat\(/.test(SRC));
   check('判据综合三种来源', /function videoPresentNow\(\)[\s\S]{0,500}?hasPlayableVideoNow\(\)[\s\S]{0,200}?subtreeHasVideo\(\)[\s\S]{0,200}?videoSeenOnThisNode\(\)/.test(SRC));
 
   /* ---- 环节 ③:排定的点击必须可撤销(本次事故的直接死因) ---- */
@@ -1112,6 +1112,49 @@ console.log('\n=== 27. v2.9:后台恢复的计数与日志失真 ===');
         /doPlay\('回到前台'\);[\s\S]{0,400}?S\.lastTick = Date\.now\(\);/.test(SRC));
 
   check('版本号已同步且不低于 v2.9', verOk('2.9'),
+        `代码 v${CODE_VER} / manifest ${MF_VER}`);
+}
+
+console.log('\n=== 28. v2.10:识别"页面被浏览器冻结" ===');
+{
+  /* 真机日志:22:51:11 → 23:01:47 有 **10.5 分钟完全空白** ——
+   * 没有 pause、没有恢复、连心跳都停了(诊断串写着"心跳=633s前",而 633 秒正好等于那段空白);
+   * 视频 frame 的存活时长却是 730 秒(同一实例,从未重载)。
+   * 结论:Chrome 的后台节能把整个标签页**冻结**了(隐藏约 5 分钟且"不发声")——
+   * 冻结期间定时器与事件全部暂停、视频也不再解码,**任何重试都不可能生效**。
+   * 用户当时的感受就是"白等了十分钟,而日志里什么都没有"。 */
+
+  check('存在冻结检测(按看门狗的实际间隔判断)',
+        SRC.includes('function ') === true && /const gap = S\.lastWatchAt \? nowTs - S\.lastWatchAt : 0;/.test(SRC));
+  check('阈值远大于后台定时器节流的最坏值(1 分钟)',
+        (() => { const m = /freezeDetectMs:\s*(\d+)/.exec(SRC); return !!m && Number(m[1]) >= 90000; })(),
+        '阈值比节流周期还小 → 会把正常的后台节流误报成冻结');
+  check('冻结会写日志并给出可行建议',
+        /页面被浏览器冻结了约 \$\{mins\} 分钟[\s\S]{0,400}?拖成独立窗口/.test(SRC),
+        '只字不提 → 用户对着一段空白日志无从判断');
+  check('冻结会发系统通知(用户在别的网页上也看得到)',
+        /notify\('课程页被浏览器冻结了'/.test(SRC));
+  check('同一段冻结不重复刷屏', /nowTs - \(S\.freezeLoggedAt \|\| 0\) > 60000/.test(SRC));
+  check('冻结结束后刷新计时基准(避免紧接着误报卡死)',
+        /if \(gap >= CONFIG\.freezeDetectMs\)[\s\S]{0,1200}?S\.lastTick = nowTs;/.test(SRC));
+  check('冻结结束后允许立刻恢复一次',
+        /if \(gap >= CONFIG\.freezeDetectMs\)[\s\S]{0,1400}?S\.hiddenLastTryAt = 0;/.test(SRC));
+
+  /* ② 基础重试间隔降到 1 秒(站点每 5 秒暂停一次时,把死等时间减半) */
+  check('基础重试间隔已从 2 秒降到 1 秒',
+        SRC.includes('hiddenResumeBaseMs: 1000'),
+        '2 秒的死等在"站点每 5 秒暂停一次"的时段里白白吃掉 40% 的时间');
+
+  /* ③ 诊断串不再自相矛盾 */
+  check('诊断串把"节点判断"和"最终结论"分开说',
+        /心跳=\$\{beatText\}/.test(SRC) && SRC.includes('计入判据') && SRC.includes('不计入'),
+        '原来的 `(同节点,计入,不计入)` 一句话里同时说计入与不计入,排障只会更困惑');
+  check('不再残留旧的矛盾写法', !SRC.includes("'同节点,计入'") && !SRC.includes("',判定为有视频'"));
+  check('不计入时会说明原因(超兜底 / 别的节点)',
+        /已超过 \$\{Math\.round\(VIDEO_BEAT_TTL_MS \/ 60000\)\} 分钟兜底/.test(SRC) &&
+        SRC.includes("'记录的是别的节点'"));
+
+  check('版本号已同步且不低于 v2.10', verOk('2.10'),
         `代码 v${CODE_VER} / manifest ${MF_VER}`);
 }
 

@@ -77,8 +77,11 @@ const BACKOFF = numOf(/hiddenResumeBackoff:\s*([\d.]+)/, 'hiddenResumeBackoff');
 check('节奏常量已从源文件读到', [BASE, MAX, BACKOFF].every((x) => x !== null && x > 0),
       `BASE=${BASE} MAX=${MAX} BACKOFF=${BACKOFF}`);
 if (!ok || BASE === null || MAX === null || BACKOFF === null) process.exit(1);
-check('基准间隔不至于太密(≥1 秒)', BASE >= 1000,
-      `基准 ${BASE}ms → play/pause 高频空转,烧 CPU 且日志爆掉`);
+check('基准间隔不至于太密(≥0.5 秒)', BASE >= 500,
+      `基准 ${BASE}ms → play/pause 高频空转,烧 CPU 且日志爆掉;` +
+      '真正防空转的是"没进展就翻倍退避"(见第 3 节的断言)');
+check('基准间隔不至于太稀(≤3 秒)', BASE <= 3000,
+      `基准 ${BASE}ms → 站点每 5 秒暂停一次时,死等就吃掉一半以上时间(真机日志实测)`);
 check('退避上限不至于太稀(≤30 秒)', MAX <= 30000, `上限 ${MAX}ms → 每次只能播十来秒,效率太低`);
 
 /** 假作用域:只注入这两个函数需要的状态。 */
@@ -175,12 +178,16 @@ console.log('\n=== 4. 回放真机场景:每次恢复能播约 10 秒 ===');
   check('后台播放效率 = 10s / (10s + 2s) ≈ 83%', (10000 / (10000 + BASE)) > 0.8,
         `实际 ${Math.round((10000 / (10000 + BASE)) * 100)}%`);
 
-  /* 反向:重试根本没用(站点立刻再暂停)→ 应当快速退避,别把 CPU 烧光 */
+  /* 反向:重试根本没用(站点立刻再暂停)→ 应当快速退避,别把 CPU 烧光。
+   * 步数由常量推导,不写死 —— 否则一改基准间隔,这条断言就会以"4 次"为前提下失效
+   * (v2.10 把基准从 2 秒降到 1 秒时就撞上了)。 */
   const sc2 = makeScope({ now: T });
+  const needCalls = Math.ceil(Math.log2(MAX / BASE)) + 1;
   const noProgress = [];
-  for (let i = 0; i < 4; i++) noProgress.push(sc2.nextHiddenResumeDelay(false));
-  check('完全无进展时迅速退避(4 次内到上限)',
-        noProgress[noProgress.length - 1] === MAX, noProgress.join(','));
+  for (let i = 0; i < needCalls; i++) noProgress.push(sc2.nextHiddenResumeDelay(false));
+  check(`完全无进展时迅速退避(${needCalls} 次内到上限)`,
+        noProgress[noProgress.length - 1] === MAX,
+        `${noProgress.join(',')}(BASE=${BASE} MAX=${MAX})`);
 }
 
 /* ==================== 5. 用户暂停的优先级不被破坏 ==================== */
