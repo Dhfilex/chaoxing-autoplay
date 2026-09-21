@@ -37,7 +37,7 @@
    * 的情况,而旧代码的日志与新代码相似,极难分辨,白白浪费了数轮排查。
    * 因此:面板标题与启动日志都显示版本号 —— 用户看一眼就知道挂的是哪一版。
    *   改代码时**请同步上调这个数字**。 */
-  const EXT_VERSION = 'v2.7';
+  const EXT_VERSION = 'v2.8';
   const IGNORED_FRAME_IDS = new Set([
     'reportFrame', 'popFrameId', 'hidePopFrameId', 'voteIframe', 'mindmap', 'ueditor_0',
   ]);
@@ -127,6 +127,26 @@
      * 各跑一份、一跑就是几小时 → 日志被这些重复提示刷满。 */
     longWaitNoticeMs: 20 * 60 * 1000,
 
+    /* ---- 后台播放(v2.8,用户明确要求"它自己想办法播下去,不用我管")----
+     * 背景:超星的规则是"页面不可见就暂停播放"。真机日志(2026-09)显示:
+     *   ```
+     *   19:09:19 视频已开始播放(第 1 个绑定,0:00s 处)   ← 后台里也能播起来
+     *   19:09:29 pause 事件 (ended=false, hidden=true)   ← 10 秒后站点又暂停
+     *   ...之后 71 分钟里视频一动不动(用户以为在刷课,其实白等)...
+     *   ```
+     * 关键观察:**`pause` 事件是事件驱动的,比被节流的定时器快得多**。
+     * 后台标签页的定时器会被 Chrome 节流到约每分钟一次,但媒体事件照常派发 ——
+     * 所以"一被暂停就立刻重试"比"等看门狗醒来再试"快几十倍。
+     * 每次成功恢复都能真正播放一段时间(实测约 10 秒),因此持续重试是有效的。 */
+    hiddenResume: true,             // 后台被站点暂停后,是否自动持续重试恢复
+    hiddenResumeBaseMs: 2000,       // 重试间隔基准(≥2 秒,避免 play/pause 高频空转烧 CPU)
+    hiddenResumeMaxMs: 15000,       // 一直没进展时的退避上限
+    hiddenResumeBackoff: 2,         // 无进展时的退避倍数(翻倍:尽快退到上限,别白烧 CPU)
+    hiddenResumeLogEvery: 10,       // 每重试多少次记一条日志(防刷屏)
+    hiddenNotifyAfterMs: 60000,     // 后台暂停持续多久后发系统通知
+    hiddenNotifyEveryMs: 15 * 60 * 1000,  // 通知最短间隔
+    hiddenNotifyMax: 3,             // 最多提醒几次(之后不再打扰)
+
     /* ---- 倍速策略 ---- */
     // 允许的最高倍速。真机实测超星上限为 2;内核只会从真实档位里取值,
     // 因此这个值只是"天花板",不会凭空造出播放器不支持的档位。
@@ -202,9 +222,19 @@
     userPausedHold: false,
     pausedHoldLogged: false,
 
-    /* ---- 后台标签页相关(v2.7)---- */
-    hiddenPaused: false,             // 是否已判定"暂停是后台导致的"(只记一次日志)
+    /* ---- 后台标签页相关(v2.7 起)---- */
+    hiddenPaused: false,             // 是否正处于"页面隐藏导致的暂停"
     visibilityListenerInstalled: false,  // 可见性监听是否已装(一个 frame 只装一次)
+    /* ---- 后台自动重试(v2.8)---- */
+    hiddenFirstAt: 0,                // 本段"后台暂停"从何时开始(用于计时发通知)
+    hiddenTries: 0,                  // 本段里重试了多少次
+    hiddenLastTryAt: 0,              // 上次重试的时刻(用于限流)
+    hiddenDelay: 0,                  // 当前重试间隔(自适应退避后)
+    hiddenLastProgress: 0,           // 上次重试时视频进度(用于判断这次重试有没有用)
+    hiddenNotifiedAt: 0,             // 上次发通知的时刻
+    hiddenNotifyCount: 0,            // 已发通知次数
+    webLockHeld: false,              // 是否持有 Web Lock(降低后台定时器节流)
+    webLockRelease: null,            // 释放 Web Lock 用
     blockedByTask: false,   // 是否因"本节有未完成任务"而暂停(面板据此显示说明)
     blockedKind: 'video',   // 'video' = 视频看完但有练习;'nonvideo' = 本节点本身不是视频
     confirmHandled: false,  // 本次推进是否已处理过任务点确认弹窗(防重复处理)
@@ -1337,6 +1367,12 @@
       common.push(['已跳过的未完成节', `${skippedList.length} 节(进度不会到 100%)`]);
     }
 
+    /* 后台暂停时,把状态与"怎么彻底避免"直接写在常用区(v2.8)。
+     * 教训:v2.7 的日志里写着"请看面板'详细'里的后台说明",而那个说明**根本没做** ——
+     * 承诺了却没兑现,比不承诺更糟。现在真的补上了。 */
+    if (S.hiddenPaused) {
+      common.push(['后台播放', `站点已暂停 · 已自动重试 ${S.hiddenTries || 0} 次`]);
+    }
     /* 用户暂停时,把"为什么不动"直接写在常用区 —— 用户第一眼就能看到怎么继续 */
     if (S.userPausedHold) {
       common.push(['暂停', '已按你的暂停停住 —— 点播放器继续']);
@@ -1360,6 +1396,11 @@
             S.muteChoice === null ? '跟随播放器(不干预)' : (S.muteChoice ? '静音' : '不静音')}`
         : (S.muteChoice === null ? '跟随播放器(不干预)' : (S.muteChoice ? '静音(待视频出现)' : '不静音(待视频出现)'))],
       ['暂停/结束', v ? `${v.paused} / ${v.ended}` : '—'],
+      /* 后台播放说明(v2.8,兑现 v2.7 日志里那句承诺) */
+      ['后台播放', S.hiddenPaused
+        ? `页面不可见,站点已暂停 · 程序自动重试中(已 ${S.hiddenTries || 0} 次,间隔 ${Math.round((S.hiddenDelay || CONFIG.hiddenResumeBaseMs) / 1000)}s)`
+        : (document.hidden ? '页面不可见(尚未被暂停)' : '页面可见 · 正常播放')],
+      ['想挂机刷课', '把课程页拖成独立窗口放旁边(不要最小化)—— 超星就不会暂停'],
       ['就绪/源', v ? `rs=${v.readyState} ns=${v.networkState} src=${(v.currentSrc || v.src || '空').slice(-16)}` : '—'],
       ['档位候选', v ? JSON.stringify(readRates()) : '—'],
       ['下一节按钮', (() => {
@@ -2611,7 +2652,11 @@
     }
     S.state = 'PLAYING';
     S.resumeAttempts = 0;        // 成功播放即清零,避免历史计数误触发上限
-    S.stalls = 0;
+    /* 注意:**不在这里清 S.stalls**(v2.8)。
+     * "连续卡死"的语义是"一直没有播放进展",而我们的 play() 每次都能让本事件
+     * 短暂触发(站点往往毫秒后又暂停),于是计数被反复清零 ——
+     * 真机日志里永远是"(第 1 次)",上限保护形同虚设。
+     * 现在只在**看门狗观察到 currentTime 真的推进**时才清零。 */
     S.startAttempts = 0;         // 已确认播起来,清空起播重试计数
     S.noSourceTicks = 0;
     S.consecutiveSkips = 0;      // 真的播起来了 → 连续跳过熔断计数清零
@@ -2772,25 +2817,23 @@
     if (v.ended) { renderPanel(); return; }
     if (!S.enabled) return;              // 已停用:绝不干预用户的任何操作
 
-    /* ===== 页面在后台时不要跟站点对着干(v2.7)=====
-     * 真机日志(2026-09):
-     *   ```
-     *   14:13:21 pause 事件 (ended=false, hidden=true)
-     *   14:13:21 检测到视频未开始播放,尝试自动起播
-     *   ...每 5 秒重复一分多钟...
-     *   ```
-     * `hidden=true` 说明**页面在后台**,而站点(超星)的策略就是"不可见就暂停播放"。
-     * 我们的自动恢复于是变成一场拉锯:我们 play() → 站点 pause() → 再 play()……
-     * 既没意义(站点会立刻再暂停),又刷满日志,还会掩盖真正的问题。
-     *
-     * 正确做法:识别出这是"后台导致的暂停",**记一次说明就不再重试**,
-     * 等页面重新可见时(visibilitychange)自动恢复一次 —— 那时站点不会再暂停。 */
+    /* ===== 页面在后台 → 由站点暂停引起,自动持续重试(v2.8)=====
+     * v2.7 在这里的做法是"记一次说明就不管了,等回到前台再恢复" ——
+     * 结果是用户切走后 **71 分钟一个视频都没播**(而他以为在刷课)。
+     * 用户明确要求改成"程序自己继续播下去,不用我回来操作",因此现在:
+     *   ① 立刻发起一次恢复(事件驱动,比被节流的定时器快得多);
+     *   ② 之后由看门狗与后续的 pause 事件持续重试;
+     *   ③ 限流 + 自适应退避(见 canTryHiddenResume / nextHiddenResumeDelay);
+     *   ④ 持续超过 1 分钟就发**系统通知**,让用户在别的网页上也能知道。 */
     if (document.hidden) {
       if (!S.hiddenPaused) {
         S.hiddenPaused = true;
-        log('页面当前不可见(在后台),站点会暂停播放 —— 这不是故障');
-        log('  切回课程页即可自动继续;若想让它在后台也播,请看面板"详细"里的后台说明');
+        S.hiddenFirstAt = Date.now();
+        S.hiddenTries = 0;
+        S.hiddenDelay = 0;              // 每段后台暂停都从基准间隔重新开始
+        S.hiddenLastProgress = 0;
       }
+      tryHiddenResume('后台恢复(站点暂停)');
       renderPanel();
       return;
     }
@@ -2846,15 +2889,154 @@
       document.addEventListener('visibilitychange', () => {
         if (!S.enabled) return;
         if (document.hidden) return;
+        /* 回到前台:后台暂停这一段结束,记一行小结(便于核对后台到底播了多少) */
+        if (S.hiddenPaused) {
+          const mins = Math.round((Date.now() - (S.hiddenFirstAt || Date.now())) / 60000);
+          log(`页面已回到前台 —— 后台期间自动恢复尝试了 ${S.hiddenTries || 0} 次,` +
+              `持续约 ${mins} 分钟`);
+          S.hiddenPaused = false;
+          S.hiddenFirstAt = 0;
+          S.hiddenTries = 0;
+          S.hiddenDelay = 0;
+          S.hiddenNotifyCount = 0;
+        }
         /* 回到前台:如果视频停着,补一次恢复 */
         const v = S.video;
-        if (!v || !v.paused || v.ended) { S.hiddenPaused = false; return; }
-        if (!canAutoResume(Date.now())) { S.hiddenPaused = false; return; }
+        if (!v || !v.paused || v.ended) return;
+        if (!canAutoResume(Date.now())) return;
         log('页面已回到前台 —— 尝试恢复播放');
-        S.hiddenPaused = false;
         doPlay('回到前台');
         renderPanel();
       });
+    } catch { /* 忽略 */ }
+  }
+
+  /* ==================== 后台自动恢复播放(v2.8)====================
+   * 用户要求:"遇到课程页在后台、超星已暂停播放时,程序自己继续开始播放,
+   *            不需要我再回到网页或自己点开始。"
+   *
+   * 为什么这件事**值得**做(而不是像 v2.7 那样等回到前台):
+   * 真机日志显示,每次成功恢复能真正播放约 10 秒才被站点再次暂停;
+   * 而 `pause` 事件是事件驱动的 —— 后台标签页里定时器被节流到 1 分钟一次,
+   * 但媒体事件照常派发。所以"一被暂停就立刻重试"能把恢复延迟从一分钟压到几秒。
+   *
+   * 三条纪律:
+   *   ① **限流**:两次尝试至少间隔 hiddenResumeBaseMs(默认 2 秒),
+   *      否则会出现 play→pause→play 的高频空转(烧 CPU、日志爆掉、还可能被判定为异常行为);
+   *   ② **自适应退避**:上一次重试如果没换来任何进度,间隔就按 1.5 倍放大(上限 15 秒);
+   *      一旦真的播起来了又回到基准 —— 努力用在有效的地方;
+   *   ③ **只重试,不伪造**:这里做的仍然只是"让视频真的播起来",
+   *      站点自己的计时与上报照常工作,我们不碰任何上报接口(合规红线)。
+   */
+
+  /** 计算并记录"下一次重试的间隔"(毫秒)。
+   *
+   *  语义(踩过一次坑后定稿):传进来的是**上一次尝试有没有带来进展**。
+   *  第一次调用时还没有任何记录 → 一律返回基准间隔,**不放大** ——
+   *  早先的写法把"当前间隔"和"下一次间隔"混在一起,首次调用就乘了一次倍数,
+   *  白白把第一次重试推迟了 1.5 倍(测试抓到)。
+   *  之后:有进展 → 回到基准;没进展 → **翻倍**(上限 hiddenResumeMaxMs)。
+   *  翻倍而不是 1.5 倍:站点完全不给播的时候要尽快退到上限,别白烧 CPU。 */
+  function nextHiddenResumeDelay(progressed) {
+    const base = CONFIG.hiddenResumeBaseMs;
+    const max = CONFIG.hiddenResumeMaxMs;
+    const cur = Number(S.hiddenDelay) || 0;
+    if (cur <= 0) {                      // 首次:基准,不放大
+      S.hiddenDelay = base;
+      return base;
+    }
+    const next = progressed ? base : Math.min(max, Math.round(cur * CONFIG.hiddenResumeBackoff));
+    S.hiddenDelay = next;
+    return next;
+  }
+
+  /** 现在允许对"后台暂停"再试一次吗?(限流闸门 —— 唯一入口,别再各写一遍) */
+  function canTryHiddenResume(now) {
+    if (!S.enabled) return false;
+    if (!CONFIG.hiddenResume) return false;
+    if (!S.hiddenPaused) return false;
+    if (!S.video || S.video.ended) return false;
+    if (!S.video.paused) return false;                 // 已经在播,不用管
+    if (S.userPausedHold) return false;                // 你自己按的暂停优先
+    const wait = Number(S.hiddenDelay) > 0 ? Number(S.hiddenDelay) : CONFIG.hiddenResumeBaseMs;
+    return (now - (Number(S.hiddenLastTryAt) || 0)) >= wait;
+  }
+
+  /** 后台暂停持续太久 → 发一条**系统通知**(用户在别的网页上也能看到)。
+   *  这是 v2.7 漏掉的关键一环:上次用户白等了 71 分钟,因为面板与日志都在后台看不到。 */
+  function maybeNotifyHiddenPause(now) {
+    const startedAt = Number(S.hiddenFirstAt) || now;
+    if (now - startedAt < CONFIG.hiddenNotifyAfterMs) return;
+    if (S.hiddenNotifyCount >= CONFIG.hiddenNotifyMax) return;
+    if (now - (Number(S.hiddenNotifiedAt) || 0) < CONFIG.hiddenNotifyEveryMs) return;
+    S.hiddenNotifiedAt = now;
+    S.hiddenNotifyCount++;
+    const mins = Math.round((now - startedAt) / 60000);
+    notify('课程页在后台,超星已暂停播放',
+      `已持续 ${mins} 分钟。程序正在自动重试恢复(无需你操作)。` +
+      `想彻底避免:把这个课程页拖成**独立窗口**放在旁边(不要最小化),超星就不会暂停。`);
+  }
+
+  /** 执行一次后台恢复尝试。返回是否真的发起了 play()。 */
+  function tryHiddenResume(why) {
+    const now = Date.now();
+    if (!canTryHiddenResume(now)) return false;
+    const v = S.video;
+    const before = v.currentTime;
+    S.hiddenLastTryAt = now;
+    S.hiddenTries = (Number(S.hiddenTries) || 0) + 1;
+
+    /* 判断"上一次重试有没有用":进度动了多少。第一次没有基准,按无进展处理。 */
+    const progressed = Number.isFinite(S.hiddenLastProgress) && S.hiddenLastProgress > 0 &&
+                       before > S.hiddenLastProgress + 0.5;
+    S.hiddenLastProgress = before;
+    const delay = nextHiddenResumeDelay(progressed);
+
+    if (S.hiddenTries === 1) {
+      log('页面在后台,站点暂停了播放 —— 程序将自动持续重试恢复(无需你操作)');
+      log('  想彻底避免:把这个课程页拖成独立窗口放在旁边(不要最小化),超星就不会暂停');
+    } else if (S.hiddenTries % CONFIG.hiddenResumeLogEvery === 0) {
+      log(`后台自动恢复:已重试 ${S.hiddenTries} 次,` +
+          `当前间隔 ${Math.round(delay / 1000)}s(有进展就加快,没进展就放慢)`);
+    }
+
+    applyRate('后台恢复前复核');
+    doPlay(why || '后台恢复');
+    maybeNotifyHiddenPause(now);
+    renderPanel();
+    return true;
+  }
+
+  /** 申请一个 Web Lock —— 用来降低浏览器对后台标签页的定时器节流。
+   *
+   *  为什么:Chrome 对隐藏标签页有"密集节流"(隐藏约 5 分钟后,定时器最多每分钟唤醒一次),
+   *  而**持有 Web Lock 的页面属于豁免对象**。我们的看门狗与推进检查都靠定时器,
+   *  拿到豁免后后台的响应会快很多(重试也更及时)。
+   *
+   *  诚实说明:**这是"可能有效"的优化,不是保证** —— 浏览器策略会变。
+   *  因此它只影响"快慢",不影响正确性:拿不到 Lock 就退化成"靠 pause 事件重试",
+   *  逻辑照样成立。日志里会写明是否申请成功,便于真机核对。 */
+  function holdBackgroundWebLock() {
+    if (S.webLockHeld) return;
+    try {
+      if (typeof navigator === 'undefined' || !navigator.locks || !navigator.locks.request) {
+        log('浏览器不支持 Web Lock —— 后台恢复将依赖媒体事件(仍然有效,但节奏取决于站点暂停频率)');
+        return;
+      }
+      S.webLockHeld = true;
+      navigator.locks.request('dsh-autoplay-background', () =>
+        new Promise((resolve) => { S.webLockRelease = resolve; }))
+        .then(() => { S.webLockHeld = false; })
+        .catch(() => { S.webLockHeld = false; });
+      log('已申请 Web Lock:降低浏览器对后台标签页的定时器节流(让后台恢复更及时)');
+    } catch { /* 忽略:没有它也能工作 */ }
+  }
+
+  /** 释放 Web Lock(停用程序时调用,别一直占着)。 */
+  function releaseBackgroundWebLock() {
+    try {
+      if (S.webLockRelease) { S.webLockRelease(); S.webLockRelease = null; }
+      S.webLockHeld = false;
     } catch { /* 忽略 */ }
   }
 
@@ -3301,6 +3483,13 @@
         if (el.currentTime >= 3) explainNoSkip(el);
       }
 
+      /* 后台自动恢复(v2.8):看门狗是**第二道**重试来源。
+       * 第一道是 pause 事件(快),但后台标签页的定时器会被节流到 1 分钟一次,
+       * 所以这里主要是兜底;真正的响应速度靠事件那一条。
+       * 注意顺序:必须在 ensureStarted 之前 —— 后台场景下 ensureStarted 会因为
+       * "视频在暂停"而反复计数重试,让 canTryHiddenResume 统一管节奏更清楚。 */
+      if (S.hiddenPaused) tryHiddenResume('后台恢复(看门狗)');
+
       // 确保真的开始播放(修掉"已看完视频不播"的 bug)
       ensureStarted();
 
@@ -3311,9 +3500,17 @@
             S.stalls++;
             S.state = 'RECOVERING';
             log(`卡死 ${Math.round(stuckFor / 1000)}s,尝试恢复(第 ${S.stalls} 次)`);
-            if (S.stalls > 6) {
-              S.state = 'BLOCKED';
-              log('连续卡死过多,停止恢复');
+            if (S.stalls > CONFIG.maxStalls) {
+              /* v2.8:后台暂停场景下**不要**标 BLOCKED ——
+               * 那种情况已经由 tryHiddenResume 按自己的限流+退避节奏接管,
+               * 标成 BLOCKED 反而会挡住别的流程(比如面板状态、非视频跳过判定)。
+               * 只有"前台真的卡住"才值得停下来报警。 */
+              if (S.hiddenPaused) {
+                log('  页面在后台:不再走卡死恢复,改由后台自动恢复接管');
+              } else {
+                S.state = 'BLOCKED';
+                log(`连续卡死超过 ${CONFIG.maxStalls} 次,停止恢复`);
+              }
             } else {
               doPlay('卡死恢复');
               S.lastTick = Date.now();
@@ -3323,6 +3520,13 @@
           S.lastTime = el.currentTime;
           S.lastTick = Date.now();
           if (S.state === 'RECOVERING') S.state = 'PLAYING';
+          /* v2.8:卡死计数**只在进度真的推进时**清零。
+           * 原来的写法是"onPlaying 事件清零" —— 而我们的 play() 每次都能让
+           * playing 事件短暂触发(哪怕站点毫秒后又暂停),于是计数被反复清零,
+           * 真机日志里永远是"(第 1 次)",上限保护也永远不触发。
+           * 教训:计数器的清零条件必须与它的语义一致 ——
+           * "连续卡死"的语义是"一直没有播放进展",那就该按"有没有进展"来清零。 */
+          if (S.stalls > 0) S.stalls = 0;
         }
       } else {
         // 暂停状态不判定卡死,但刷新计时基准
@@ -3763,6 +3967,10 @@
      * 因此这里无条件清除,不依赖过滤器的正确性。 */
     clearUserPaused();
 
+    /* 开启时申请 Web Lock:降低后台标签页的定时器节流,让后台恢复更及时(v2.8)。
+     * 这里申请而不是在 bind 里申请 —— 开关是"程序在工作"的唯一真值来源。 */
+    holdBackgroundWebLock();
+
     if (S.video && S.video.isConnected) {
       /* 路径 B:视频元素仍在文档里 → 唤醒。
        * 必须同时做三件事:
@@ -3855,6 +4063,14 @@
     S.advanceScheduled = false;
     S.resumeAttempts = 0;
     S.startAttempts = 0;
+    /* 后台自动恢复的中间状态也要清:停用后不该再有任何重试,也不该占着 Web Lock */
+    S.hiddenPaused = false;
+    S.hiddenFirstAt = 0;
+    S.hiddenTries = 0;
+    S.hiddenDelay = 0;
+    S.hiddenLastTryAt = 0;
+    S.hiddenNotifyCount = 0;
+    releaseBackgroundWebLock();
   }
 
   function waitForVideo() {

@@ -27,10 +27,25 @@ $zip = "release\dsh-autoplay-v$Version.zip"
 
 Write-Host "=== 发布包:$root ===" -ForegroundColor Cyan
 
-if (-not (Test-Path "$root\extension\manifest.json")) {
-  Write-Host "✗ 找不到 $root\extension\manifest.json —— 请先手工创建并同步扩展文件" -ForegroundColor Red
+# ---------- 0. 先把源码同步进发布包(必须有这一步) ----------
+# 真实踩坑(v2.8):脚本原来只做"校验 + 打包",扩展文件靠手工复制。
+# 于是"改完源码又改了一次,但忘了重新复制"时,打出来的包里是**旧代码** ——
+# 而版本号检查照样通过(manifest 没变),只有 test-release.mjs 的长度比对才抓得到。
+# 这类"改了源忘了同步发布包"正是本项目文档里反复强调的老问题,
+# 因此把复制本身交给脚本:只要跑这一条命令,包里的代码必然是最新的。
+$srcExt = 'apps\extension'
+if (-not (Test-Path "$srcExt\manifest.json")) {
+  Write-Host "✗ 找不到 $srcExt\manifest.json —— 请确认在项目根目录运行" -ForegroundColor Red
   exit 1
 }
+New-Item -ItemType Directory -Force -Path "$root\extension\icons" | Out-Null
+Copy-Item "$srcExt\manifest.json" "$root\extension\" -Force
+Copy-Item "$srcExt\background.js" "$root\extension\" -Force
+Copy-Item "$srcExt\content.js"    "$root\extension\" -Force
+Copy-Item "$srcExt\popup.html"    "$root\extension\" -Force
+Copy-Item "$srcExt\icons\*.png"   "$root\extension\icons\" -Force
+$newest = (Get-Item "$srcExt\content.js").LastWriteTime
+Write-Host ("  ✓ 已同步扩展文件(源码 content.js 修改时间 {0:yyyy-MM-dd HH:mm:ss})" -f $newest) -ForegroundColor Green
 
 # ---------- 1. 版本号一致性 ----------
 Write-Host "`n[1/5] 校验版本号一致性" -ForegroundColor Cyan

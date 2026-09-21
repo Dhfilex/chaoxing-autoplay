@@ -79,6 +79,11 @@ const SUITES = [
     what: '唯一判据 canAutoResume:归因窗口、持久让路、解除口;回放"暂停后视频却走到末尾"',
   },
   {
+    name: '后台自动恢复播放(v2.8)',
+    path: 'tools/test-hidden-resume.mjs',
+    what: '后台被站点暂停后自动重试的节奏:限流、自适应退避、不推翻用户暂停',
+  },
+  {
     name: 'content.js 结构不变量',
     path: 'tools/test-content-structure.mjs',
     what: '关键赋值未丢失、渲染永不抛出、开关默认值、面板 UI、渲染变量声明',

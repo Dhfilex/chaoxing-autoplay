@@ -973,14 +973,20 @@ console.log('\n=== 25. v2.7:后台标签页不再被误判成"非视频节点" =
   check('识别"后台导致的暂停"', /if \(document\.hidden\) \{/.test(SRC) &&
         /S\.hiddenPaused = true/.test(SRC),
         '继续每 5 秒 play() 一次 → 与站点拉锯、刷满日志,问题被掩盖');
-  check('后台暂停只记一次日志', /if \(!S\.hiddenPaused\) \{[\s\S]{0,400}?log\('页面当前不可见/.test(SRC));
+  /* v2.8 起:后台暂停不再是"记一次就不管",而是持续重试 ——
+   * 因此这里改断言"第一次会记一条说明 + 之后按 hiddenResumeLogEvery 节流",
+   * 而不是"只记一次"。旧断言被行为变化淘汰,正是它起作用的表现。 */
+  check('后台暂停会记一条说明(而不是静默)',
+        /if \(!S\.hiddenPaused\) \{[\s\S]{0,600}?S\.hiddenFirstAt = Date\.now\(\)/.test(SRC));
+  check('后台重试日志按次数节流(不刷屏)',
+        /S\.hiddenTries % CONFIG\.hiddenResumeLogEvery === 0/.test(SRC));
   check('存在页面可见性监听', SRC.includes('function attachVisibilityListener'));
   /* 这条是本轮自己踩的坑:函数写了、却忘了调用 —— 结构测试当时只查"函数存在" */
   check('★ 可见性监听确实被接上了线(不只是定义)',
         /attachVisibilityListener\(\);\s*\n\s*\}/.test(SRC),
         '定义了却没人调用 → 回到前台什么都不发生,而且测不出来');
   check('回到前台会补一次恢复播放',
-        /visibilitychange[\s\S]{0,700}?doPlay\('回到前台'\)/.test(SRC));
+        /visibilitychange[\s\S]{0,1600}?doPlay\('回到前台'\)/.test(SRC));
   check('可见性监听只装一次', /if \(S\.visibilityListenerInstalled\) return;/.test(SRC));
 
   /* ---- ③ 上一轮确认的四个小修 ---- */
@@ -999,6 +1005,69 @@ console.log('\n=== 25. v2.7:后台标签页不再被误判成"非视频节点" =
         '取末尾 40 字符会把开头削掉,显示成 `odules/video/...` 这种像乱码的东西');
 
   check('版本号已同步且不低于 v2.7', verOk('2.7'),
+        `代码 v${CODE_VER} / manifest ${MF_VER}`);
+}
+
+console.log('\n=== 26. v2.8:后台被暂停后,程序自己把视频播下去 ===');
+{
+  /* 用户要求(原话):"遇到课程页在后台,超星已暂停播放,然后程序继续开始播放,
+   * 这样不需要我再次回到网页或者自己再次点击开始。"
+   * 背景:真机日志显示后台 71 分钟一个视频都没播 —— 用户以为在刷课。 */
+
+  check('存在后台自动恢复', SRC.includes('function tryHiddenResume'));
+  check('有独立的限流/退避判据(不再各写一遍)',
+        SRC.includes('function canTryHiddenResume') && SRC.includes('function nextHiddenResumeDelay'));
+  check('pause 事件那条路径会发起恢复(事件驱动,比被节流的定时器快)',
+        /if \(document\.hidden\) \{[\s\S]{0,900}?tryHiddenResume\('后台恢复\(站点暂停\)'\)/.test(SRC),
+        '只在看门狗里重试 → 后台定时器被节流到 1 分钟一次,恢复极慢');
+  check('看门狗里也兜底重试',
+        /if \(S\.hiddenPaused\) tryHiddenResume\('后台恢复\(看门狗\)'\)/.test(SRC));
+  check('重试节奏可配置且合理',
+        SRC.includes('hiddenResumeBaseMs:') && SRC.includes('hiddenResumeMaxMs:') &&
+        SRC.includes('hiddenResumeBackoff:'));
+  check('后台暂停超过 1 分钟会发系统通知',
+        /function maybeNotifyHiddenPause[\s\S]{0,600}?notify\('课程页在后台/.test(SRC),
+        '用户切到别的网页后看不到面板与日志 → 会白等几个小时(v2.7 的事故)');
+  check('通知不会无限打扰(有次数上限与间隔)',
+        SRC.includes('hiddenNotifyMax') && SRC.includes('hiddenNotifyEveryMs'));
+  check('回到前台会小结后台期间重试了多少次',
+        /visibilitychange[\s\S]{0,900}?后台期间自动恢复尝试了/.test(SRC));
+
+  /* 合规与边界:只让视频真的播起来,不碰上报;用户的暂停仍然最高优先 */
+  check('用户暂停优先级不被后台功能推翻',
+        /function canTryHiddenResume[\s\S]{0,600}?S\.userPausedHold\) return false/.test(SRC));
+  check('后台重试不引入任何网络请求',
+        !/(fetch|XMLHttpRequest|sendBeacon)\s*\(/.test(stripComments(SRC)),
+        '触碰合规红线');
+
+  /* Web Lock:降低后台节流(尽力而为,拿不到也能工作) */
+  check('尝试申请 Web Lock 以降低后台节流',
+        SRC.includes('function holdBackgroundWebLock') && SRC.includes('navigator.locks.request'));
+  check('Web Lock 在开启时申请、停用时释放',
+        /function start\(\)[\s\S]{0,1500}?holdBackgroundWebLock\(\)/.test(SRC) &&
+        /function stop\(\)[\s\S]{0,2500}?releaseBackgroundWebLock\(\)/.test(SRC));
+  check('不支持 Web Lock 时不报错、只记一行', /不支持 Web Lock/.test(SRC));
+
+  /* 面板:兑现 v2.7 日志里那句"面板详细里的后台说明"(当时根本没做) */
+  check('面板常用区显示后台状态与重试次数',
+        /common\.push\(\['后台播放'/.test(SRC));
+  check('面板详细里有后台说明与挂机建议',
+        SRC.includes("['想挂机刷课'") && SRC.includes('拖成独立窗口'),
+        'v2.7 的日志承诺了这条说明却没做 —— 承诺了就必须兑现');
+
+  /* ③ 卡死计数器的清零条件(真机日志里"永远第 1 次"的根因) */
+  check('卡死计数不再被 playing 事件清零',
+        !/function onPlaying[\s\S]{0,1200}?S\.stalls = 0;/.test(SRC),
+        'play() 每次都能让 playing 短暂触发 → 计数被反复清零,上限保护形同虚设');
+  /* 窗口要放宽:这个分支里有一段解释"为什么不能由 playing 事件清零"的长注释 */
+  check('卡死计数只在进度真的推进时清零',
+        /\} else \{[\s\S]{0,1200}?if \(S\.stalls > 0\) S\.stalls = 0;/.test(SRC));
+  check('停手阈值用常量(不再硬编码 6)',
+        SRC.includes('CONFIG.maxStalls') && !SRC.includes('if (S.stalls > 6)'));
+  check('后台暂停时不标 BLOCKED(交给后台自动恢复接管)',
+        /if \(S\.hiddenPaused\) \{[\s\S]{0,200}?不再走卡死恢复/.test(SRC));
+
+  check('版本号已同步且不低于 v2.8', verOk('2.8'),
         `代码 v${CODE_VER} / manifest ${MF_VER}`);
 }
 
