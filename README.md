@@ -27,7 +27,8 @@
 |---|---|
 | **自动播放** | 进入视频小节自动起播;被浏览器拦下时会重试并提示你手动点一下 |
 | **最快倍速** | 自动开到播放器支持的最快档位(超星实测上限 **2x**),并在面板里可选任意档位 |
-| **播完自动下一节** | 播完等 3 秒(让站点自己上报)再切,避免与站点逻辑抢时序 |
+| **播完自动下一节** | 播完先等站点上报并观察同章节联播;确认没有后续视频才切下一节 |
+| **多视频章节联播** | 支持同一播放器换源、多个 `<video>`、并列视频 iframe、播放器内“下一集”控件,不会跳过同节后续视频 |
 | **跳过已看完** | 站点自己标记为"已完成"的小节不再重播 |
 | **跳过非视频小节** | 文档 / 测验 / 讨论类小节自动跳过(含 3.5 秒观察期,见下) |
 | **可选是否静音** | `跟随 / 有声 / 静音` 三态,选择会被记住 |
@@ -129,7 +130,7 @@ run-all-tests.mjs            一条命令跑完全部测试
 ## 测试
 
 ```
-node run-all-tests.mjs            # 全部 11 个套件
+node run-all-tests.mjs            # 全部 16 个套件
 node run-all-tests.mjs --verbose  # 打印每个套件的完整输出
 ```
 
@@ -141,10 +142,15 @@ node run-all-tests.mjs --verbose  # 打印每个套件的完整输出
 | `test-rate-probe.mjs` | 32 | 探针判定逻辑、可粘贴合法性 |
 | `test-content-regex.mjs` | 31 | 真机菜单文本解析、干扰项必须为 null |
 | `test-skip-completed.mjs` | 39 | 原文抽取判定函数,测位置判据 / 站点标记 / 误判防护 |
-| `test-nonvideo-gate.mjs` | 27 | **带时间维度**:回放"每节都跳过"事故时间线 |
+| `test-nonvideo-gate.mjs` | 30 | **带时间维度**:回放"每节都跳过"事故时间线 |
 | `test-mute.mjs` | 49 | 静音三态语义、**未选择时零写入**、写后校验 |
-| `test-content-structure.mjs` | 212 | 语法门禁、赋值未丢失、渲染不抛异常、不变量 |
+| `test-switch-sync.mjs` | 23 | 开关跨 frame 同步、幂等与停用语义 |
+| `test-pause-hold.mjs` | 28 | 用户手动暂停优先、唯一恢复判据 |
+| `test-hidden-resume.mjs` | 26 | 后台暂停自动恢复、限流与退避 |
+| `test-playlist.mjs` | 35 | 多视频章节联播:同元素换源、新视频元素、下一集控件、并列 iframe 交接与 isolated world 兜底 |
+| `test-content-structure.mjs` | 321 | 语法门禁、赋值未丢失、渲染不抛异常、联播与历史不变量 |
 | `test-release.mjs` | 29 | 发布包与源码同步、版本号一致、合规红线 |
+| `test-no-secrets.mjs` | 7 | 真实课程信息与本机路径防泄漏 |
 | `verify-icons.mjs` | 18 | PNG 结构与逐像素内容 |
 
 零依赖:测试只用 Node 24 内置能力(原生剥离 TS 类型),不需要 npm install。

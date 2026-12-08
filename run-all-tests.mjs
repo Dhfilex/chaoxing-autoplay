@@ -84,6 +84,11 @@ const SUITES = [
     what: '后台被站点暂停后自动重试的节奏:限流、自适应退避、不推翻用户暂停',
   },
   {
+    name: '多视频章节联播(v2.11)',
+    path: 'tools/test-playlist.mjs',
+    what: '同元素换源/新 video/播放器下一集控件;只在确认无后续视频时推进章节',
+  },
+  {
     name: 'content.js 结构不变量',
     path: 'tools/test-content-structure.mjs',
     what: '关键赋值未丢失、渲染永不抛出、开关默认值、面板 UI、渲染变量声明',

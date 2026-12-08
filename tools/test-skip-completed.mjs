@@ -136,6 +136,7 @@ function makeScope({ frames = [], video = null } = {}) {
     ${extracted.normTextOf}
     ${extracted.findCurrentRow}
     ${extracted.isCurrentLessonCompleted}
+    const playlistFrames = () => [];
     ${extracted.detectCompleted}
     ${extracted.findCompletionMarker}
     ${extracted.currentLessonId}

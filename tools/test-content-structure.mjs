@@ -1158,6 +1158,40 @@ console.log('\n=== 28. v2.10:识别"页面被浏览器冻结" ===');
         `代码 v${CODE_VER} / manifest ${MF_VER}`);
 }
 
+console.log('\n=== 29. v2.11:多视频章节联播 ===');
+{
+  check('ended 后先保存独立视频快照',
+        /function scheduleAdvance[\s\S]{0,500}?S\.endedSnapshot = snapshotVideo\(v\)/.test(SRC));
+  check('观察期不少于站点上报等待',
+        (() => { const m = /playlistWaitMs:\s*(\d+)/.exec(SRC); return !!m && Number(m[1]) >= 3000; })());
+  check('同一元素换源/时长变化算联播',
+        /function isPlaylistContinuation[\s\S]{0,900}?src !== previous\.src[\s\S]{0,900}?Math\.abs\(duration - previous\.duration\)/.test(SRC));
+  check('媒体事件已接入联播观察',
+        /addEventListener\('durationchange', onPlaylistMedia\)/.test(SRC) &&
+        /addEventListener\('timeupdate', onPlaylistMedia\)/.test(SRC) &&
+        /addEventListener\('seeking', onPlaylistMedia\)/.test(SRC));
+  check('确认联播会撤销章节推进闸门',
+        /function acceptPlaylistContinuation[\s\S]{0,500}?S\.advanceScheduled = false/.test(SRC));
+  check('绑定新视频与停用都会清理联播观察',
+        /function bind\(v\)[\s\S]{0,700}?clearPlaylistWatch\(\)/.test(SRC) &&
+        /function stop\(\)[\s\S]{0,900}?clearPlaylistWatch\(\)/.test(SRC));
+  check('真正推进章节前取消迟到的联播信号',
+        /function advanceToNext[\s\S]{0,300}?clearPlaylistWatch\(\)/.test(SRC));
+  check('播放器下一集控件排除章节树与任务弹窗',
+        /function isPlaylistNextControl[\s\S]{0,500}?\.jobFinishTip[\s\S]{0,500}?#prevNextFocusNext/.test(SRC));
+  check('同章节联播 iframe 只取当前 frame 之后首个待播兄弟',
+        /function findNextPlaylistFrame[\s\S]{0,500}?list\.indexOf\(selfEl\)[\s\S]{0,300}?i > index && isPendingPlaylistFrame/.test(SRC));
+  check('调用站点联播入口前必须确认存在下一视频 iframe',
+        /const nextFrame = findNextPlaylistFrame\(\)[\s\S]{0,500}?requestPlaylistNextVideo\(nextFrame\)/.test(SRC));
+  check('iframe 联播交接后旧 frame 不再推进章节',
+        /function handoffPlaylistFrame[\s\S]{0,400}?S\.advanceDone = true/.test(SRC));
+  check('联播回退有有限等待,不会无限空转',
+        /playlistButtonWaitMs:\s*(\d+)/.test(SRC) &&
+        /function waitForPlaylistButton[\s\S]{0,900}?CONFIG\.playlistButtonWaitMs/.test(SRC));
+  check('版本号已同步且不低于 v2.11', verOk('2.11'),
+        `代码 v${CODE_VER} / manifest ${MF_VER}`);
+}
+
 console.log('\n' + '='.repeat(56));
 console.log('通过 ' + pass + ' 项,失败 ' + fails.length + ' 项');
 if (fails.length) { console.log('\n失败明细:'); fails.forEach((f) => console.log('  - ' + f)); }

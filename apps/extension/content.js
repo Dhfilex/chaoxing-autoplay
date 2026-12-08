@@ -37,7 +37,7 @@
    * 的情况,而旧代码的日志与新代码相似,极难分辨,白白浪费了数轮排查。
    * 因此:面板标题与启动日志都显示版本号 —— 用户看一眼就知道挂的是哪一版。
    *   改代码时**请同步上调这个数字**。 */
-  const EXT_VERSION = 'v2.10';
+  const EXT_VERSION = 'v2.11';
   const IGNORED_FRAME_IDS = new Set([
     'reportFrame', 'popFrameId', 'hidePopFrameId', 'voteIframe', 'mindmap', 'ueditor_0',
   ]);
@@ -90,6 +90,13 @@
   const CONFIG = {
     targetRate: 2,          // 目标倍速(真机上限实测为 2)
     guardWaitMs: 3000,      // 播完后等待站点自然上报的时间
+    /* 多视频章节的联播观察期。站点可能在 ended 后复用同一个 <video> 换源,
+     * 也可能短暂清空 src/时长后再加载下一集;这些动作常晚于 3 秒上报等待。
+     * 因此总观察时间取 guardWaitMs 与下面这项的较大值,期间持续检查,
+     * 一旦确认已联播就取消章节推进。宁可多等几秒,也不能把同节后续视频跳掉。 */
+    playlistWaitMs: 6000,
+    playlistPollMs: 250,
+    playlistButtonWaitMs: 10000,
     stallThresholdMs: 8000, // currentTime 停滞多久算卡死
     maxAdvances: 200,       // 单次会话最多推进次数(防失控翻页)
     maxStalls: 6,           // 单次会话最多卡死恢复次数
@@ -183,6 +190,9 @@
     lastTick: 0,
     duration: NaN,
     guardTimer: null,
+    playlistPollTimer: null, // 联播观察期的短轮询(只持续到 ended 后的观察窗口结束)
+    endedSnapshot: null,    // ended 时保存的视频快照;同元素换源后仍可比较
+    playlistButtonTries: 0, // 当前 ended 周期已点过几次播放器内"下一集"控件
     watchdog: null,
     panelBeat: null,        // 面板心跳定时器(与视频无关,保证面板不会永久消失)
     continueBeat: null,     // 推进检查定时器(500ms,尽快响应切到非视频节点)
@@ -1849,7 +1859,8 @@
   /* ==================== 播放控制 ==================== */
   function doPlay(why) {
     const v = S.video;
-    if (!v) return;
+    if (!v || !canAutoResume(Date.now())) return;
+    setPlaylistTurn('active');
     const p = v.play();
     if (p && typeof p.catch === 'function') {
       p.catch((e) => {
@@ -1863,24 +1874,370 @@
     }
   }
 
-  /** 播完后等待 guard,再点下一节(让站点自己的上报逻辑跑完 —— 合规边界)。
+  /* ==================== 多视频章节联播 ====================
+   * 旧实现把"一个 <video> ended"直接等同于"整个章节结束"。但多视频章节里,
+   * 下一集常由站点在同一个播放器实例中加载:
+   *   - 复用同一个 <video>,只替换 src/currentSrc;
+   *   - 先 emptied/loadstart,再延迟加载元数据;
+   *   - 或替换成另一个 <video> 元素。
+   * 如果 ended 后 3 秒就点章节"下一节",第二集会被整段跳过。
    *
-   *  advanceScheduled 是一次性闸门,专门修掉真机联调暴露的"无限重试":
-   *  guard 定时器执行后会被清空,而看门狗每秒都发现"视频已到末尾",
-   *  于是每秒重新触发一次 scheduleAdvance —— 实测 40 秒里白跑了十几次。
-   *  加上闸门后,一次播放周期内只会安排一次推进。 */
-  function scheduleAdvance(at) {
-    if (S.advanceScheduled || S.advanceDone) return;
-    S.advanceScheduled = true;
+   * 这里把 ended 后的流程改成:保存快照 → 观察联播信号 → 确认没有后续视频
+   * 才推进章节。所有判断都是只读 DOM/媒体属性,不调用任何上报接口。 */
+  function videoSource(v) {
+    try { return String((v && (v.currentSrc || v.src)) || ''); } catch { return ''; }
+  }
 
-    S.state = 'GUARD_WAIT';
-    log(`已播完(${fmt(at)}),等待 ${CONFIG.guardWaitMs}ms 后切换`);
+  /** 保存 ended 时的独立快照。不能只保存元素引用:同元素换源后旧值已经丢了。 */
+  function snapshotVideo(v) {
+    if (!v) return null;
+    let duration = NaN;
+    let currentTime = NaN;
+    let ended = false;
+    try { duration = v.duration; } catch { /* 元素已移除 */ }
+    try { currentTime = v.currentTime; } catch { /* 元素已移除 */ }
+    try { ended = !!v.ended; } catch { /* 元素已移除 */ }
+    return { el: v, src: videoSource(v), duration, currentTime, ended };
+  }
+
+  /** 当前视频是否已经是 ended 快照之后的"下一集"(含同元素换源/重播)。 */
+  function isPlaylistContinuation(v, previous) {
+    if (!v || !previous) return false;
+    if (v !== previous.el) return true;
+
+    const src = videoSource(v);
+    if (src && previous.src && src !== previous.src) return true;
+
+    let duration = NaN;
+    let currentTime = NaN;
+    let ended = true;
+    let paused = true;
+    try { duration = v.duration; } catch { /* 忽略 */ }
+    try { currentTime = v.currentTime; } catch { /* 忽略 */ }
+    try { ended = !!v.ended; } catch { /* 忽略 */ }
+    try { paused = !!v.paused; } catch { /* 忽略 */ }
+    if (Number.isFinite(duration) && Number.isFinite(previous.duration) &&
+        Math.abs(duration - previous.duration) > 1) return true;
+
+    /* 同源重播也算当前章节仍有视频内容,不能点章节下一节。 */
+    /* 空 src/NaN 时长的瞬时 emptied 不算联播;必须真的开始播放或已有新时长。 */
+    return previous.ended && !ended && !paused && Number.isFinite(currentTime) &&
+           currentTime < Math.max(2, (Number.isFinite(previous.duration) ? previous.duration : 0) * 0.1);
+  }
+
+  /** 找一个同时存在的其它视频元素(某些模板会把两集都留在 DOM 中)。 */
+  function findAnotherVideo(previous) {
+    const old = previous && previous.el;
+    let list = [];
+    try { list = Array.from(document.querySelectorAll('video')); } catch { return null; }
+    for (const v of list) {
+      if (v === old || !isVisibleEl(v)) continue;
+      if (!videoSource(v)) continue;
+      try { if (v.ended) continue; } catch { /* 忽略已移除元素 */ }
+      return v;
+    }
+    return null;
+  }
+
+  /** 当前章节内并列的视频 iframe(真实 1.2 模板:两个 ans-insertvideo-module)。 */
+  function playlistFrames() {
+    try {
+      const selfEl = window.frameElement;
+      const doc = selfEl && selfEl.ownerDocument;
+      if (!doc) return [];
+      return Array.from(doc.querySelectorAll(
+        'iframe.ans-insertvideo-online, iframe.ans-insertvideo-module, iframe[src*="/ananas/modules/video/"]'
+      ));
+    } catch { return []; }
+  }
+
+  /** iframe 共用外层 DOM。按页面顺序选出唯一一个尚未交接的播放器。 */
+  function ownsPlaylistTurn() {
+    const frames = playlistFrames();
+    if (frames.length < 2) return true;
+    const self = window.frameElement;
+    if (!frames.includes(self)) return true;
+    return frames.find(isPendingPlaylistFrame) === self;
+  }
+
+  function isPendingPlaylistFrame(frame, index, frames) {
+    const turn = frame.getAttribute('data-dsh-playlist-turn');
+    if (turn === 'released') return false;
+    // 保留最后一个播放器处理整节结束。当前播放周期内等实际结束，
+    // 因为超星可能在进度达到 90% 时就标记任务点完成。
+    return turn === 'active' || index === frames.length - 1 ||
+      !frame.closest('.ans-job-finished');
+  }
+
+  function setPlaylistTurn(turn) {
+    const frames = playlistFrames();
+    const self = window.frameElement;
+    if (frames.length > 1 && frames.includes(self)) {
+      self.setAttribute('data-dsh-playlist-turn', turn);
+    }
+  }
+
+  /** 找到当前视频后面的同章节视频 iframe;找不到就绝不能调用站点联播函数。 */
+  function findNextPlaylistFrame() {
+    const list = playlistFrames();
+    const selfEl = window.frameElement;
+    const index = list.indexOf(selfEl);
+    if (index < 0) return null;
+    return list.find((frame, i) => i > index && isPendingPlaylistFrame(frame, i, list)) || null;
+  }
+
+  function playlistFrameStarted(frame) {
+    if (!frame || !isVisibleEl(frame)) return false;
+    try {
+      const doc = frame.contentDocument;
+      const video = doc && doc.querySelector('video');
+      return !!(video && !video.paused && !video.ended && video.currentTime > 0);
+    } catch { return false; }
+  }
+
+  /** 同章节下一个视频 frame 已接管:旧 frame 不再点章节下一节。 */
+  function handoffPlaylistFrame(frame) {
+    clearPlaylistWatch();
+    S.advanceScheduled = false;
+    S.advanceDone = true;
+    S.state = 'ADVANCED';
+    log('检测到同章节下一个视频 iframe 已显示,联播交接完成(不点章节下一节)');
     renderPanel();
+  }
+
+  /** 请求站点自己的联播入口。调用前必须确认确有下一个视频 iframe。
+   *  站点 chapterPlayNextVideo() 会显示下一个 iframe 并点击其播放按钮;
+   *  这是站点提供的正常"下一集"操作,不是章节导航,也不触碰上报接口。 */
+  function requestPlaylistNextVideo(nextFrame) {
+    if (!nextFrame) return false;
+    try {
+      const frames = playlistFrames();
+      if (frames[frames.indexOf(window.frameElement) + 1] === nextFrame &&
+          typeof window.chapterPlayNextVideo === 'function') {
+        window.chapterPlayNextVideo();
+        return true;
+      }
+    } catch (e) { log('站点联播入口调用失败,尝试直接显示下一视频: ' + (e && e.message)); }
+
+    /* 兜底:只操作已经确认存在的同章节视频 iframe,绝不回退到章节下一节。 */
+    try {
+      nextFrame.style.display = 'block';
+      const doc = nextFrame.contentDocument;
+      const v = doc && doc.querySelector('video');
+      if (v && (!v.paused || v.ended)) return true;
+      const btn = doc && doc.querySelector('.vjs-big-play-button');
+      if (btn && isVisibleEl(btn) && typeof btn.click === 'function') btn.click();
+      else if (v && typeof v.play === 'function') {
+        v.play()?.catch(() => {}); // 下一 frame 的看门狗继续处理起播受限。
+      }
+      return true;
+    } catch (e) {
+      log('直接切换同章节视频 iframe 失败: ' + (e && e.message));
+      return false;
+    }
+  }
+
+  function waitForPlaylistFrame(frame, startedAt) {
+    if (!S.enabled) return;
+    if (playlistFrameStarted(frame)) { handoffPlaylistFrame(frame); return; }
+    if (Date.now() - startedAt >= CONFIG.playlistButtonWaitMs) {
+      /* 已确认同章节还有视频,超时也不能点章节下一节把它跳过。 */
+      clearPlaylistWatch();
+      S.advanceScheduled = false;
+      S.advanceDone = true;
+      S.state = 'WAITING_VIDEO';
+      log('同章节下一个视频 iframe 尚未就绪,已停止本章节推进,等待其自行加载');
+      renderPanel();
+      return;
+    }
+    /* content script 运行在 isolated world,通常拿不到页面的 chapterPlayNextVideo;
+     * 直接 DOM 兜底可能第一次点击时下一 frame 尚未渲染播放按钮,因此短暂重试。 */
+    S.playlistButtonTries = (S.playlistButtonTries || 0) + 1;
+    if (S.playlistButtonTries % 4 === 0) requestPlaylistNextVideo(frame);
+    S.playlistPollTimer = setTimeout(() => waitForPlaylistFrame(frame, startedAt), CONFIG.playlistPollMs);
+  }
+
+  /** 排除章节导航/任务弹窗,避免把"下一节"误当成播放器内的"下一集"。 */
+  function isPlaylistNextControl(el) {
+    if (!el || !isVisibleEl(el)) return false;
+    try {
+      if (el.closest && el.closest('#coursetree, .posCatalog_select, .jobFinishTip, #prevNextFocusNext')) {
+        return false;
+      }
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      if (/(^|\s)(disabled|disable)(\s|$)/i.test(String(el.className || ''))) return false;
+
+      const text = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+      const label = [el.getAttribute('title'), el.getAttribute('aria-label'), el.getAttribute('data-title')]
+        .filter(Boolean).join(' ');
+      if (/^(?:播放)?(?:下一个|下个)视频$|^(?:播放)?下一集$/.test(text)) return true;
+      return /(?:下一个|下个)视频|下一集/.test(label);
+    } catch { return false; }
+  }
+
+  /** 只在播放器附近查找"下一集"控件,绝不使用章节树的下一节入口。 */
+  function findPlaylistNextButton() {
+    const selectors = [
+      '.vjs-next-button', '.vjs-next-video', '.next-video', '.next-video-btn',
+      '.nextVideo', '.nextVideoBtn', '[data-action="next-video"]', '[data-action="nextVideo"]',
+    ];
+    for (const sel of selectors) {
+      let list = [];
+      try { list = Array.from(document.querySelectorAll(sel)); } catch { list = []; }
+      for (const el of list) if (isPlaylistNextControl(el)) return { el, frame: 'self' };
+    }
+
+    /* 文本兜底:限定在视频祖先与常见播放器容器内,避免扫到课程目录。 */
+    const roots = [];
+    let cur = S.video;
+    for (let i = 0; cur && i < 6; i++, cur = cur.parentElement) roots.push(cur);
+    try {
+      roots.push(...Array.from(document.querySelectorAll('.video-js, .prism-player, [class*="player"]')));
+    } catch { /* 忽略 */ }
+    const seen = new Set();
+    for (const root of roots) {
+      if (!root || seen.has(root)) continue;
+      seen.add(root);
+      let list = [];
+      try { list = Array.from(root.querySelectorAll('button, a, [role="button"], span, div')); } catch { list = []; }
+      for (const el of list) if (isPlaylistNextControl(el)) return { el, frame: 'self' };
+    }
+    return null;
+  }
+
+  function clearPlaylistWatch() {
+    try { clearTimeout(S.guardTimer); } catch { /* 忽略 */ }
+    try { clearTimeout(S.playlistPollTimer); } catch { /* 忽略 */ }
+    try { clearInterval(S.playlistPollTimer); } catch { /* 忽略 */ }
+    S.guardTimer = null;
+    S.playlistPollTimer = null;
+    S.endedSnapshot = null;
+    S.playlistButtonTries = 0;
+  }
+
+  /** 已确认联播:撤销章节推进,继续服务当前章节里的下一集。 */
+  function acceptPlaylistContinuation(v, why) {
+    if (!S.enabled || !v) return false;
+    clearPlaylistWatch();
+    S.advanceScheduled = false;
+    S.advanceDone = false;
+    S.advanceRetries = 0;
+    S.playingLogged = false;
+    S.state = 'PLAYING';
+    log(`检测到同章节联播:${why};取消章节推进,继续播放后续视频`);
+    if (v !== S.video) bind(v);
+    else {
+      S.lastTime = v.currentTime;
+      S.lastTick = Date.now();
+      S.startAttempts = 0;
+      S.noSourceTicks = 0;
+      applyRate('联播切集');
+      applyMute('联播切集');
+      if (v.paused && !v.ended) doPlay('联播切集');
+    }
+    noteVideoBeat('联播切集');
+    renderPanel();
+    return true;
+  }
+
+  /** 观察期内持续检查换源、进度归零、新元素三种联播信号。 */
+  function watchPlaylistContinuation(previous) {
+    try { clearInterval(S.playlistPollTimer); } catch { /* 忽略 */ }
+    S.playlistPollTimer = setInterval(() => {
+      if (!S.enabled) { clearPlaylistWatch(); return; }
+      const current = S.video;
+      if (isPlaylistContinuation(current, previous)) {
+        acceptPlaylistContinuation(current, '同一播放器已换源或进度归零');
+        return;
+      }
+      const another = findAnotherVideo(previous);
+      if (another) acceptPlaylistContinuation(another, '发现新的视频元素');
+    }, CONFIG.playlistPollMs);
+  }
+
+  /** 播放器内"下一集"点击后,继续等它加载;失败才回退到章节下一节。 */
+  function waitForPlaylistButton(previous, startedAt) {
+    if (!S.enabled) return;
+    if (isPlaylistContinuation(S.video, previous)) {
+      acceptPlaylistContinuation(S.video, '下一集控件已触发换源');
+      return;
+    }
+    const another = findAnotherVideo(previous);
+    if (another) { acceptPlaylistContinuation(another, '下一集控件已加载新视频'); return; }
+
+    if (Date.now() - startedAt >= CONFIG.playlistButtonWaitMs) {
+      log('播放器内"下一集"控件点击后仍未检测到换源,回退到章节下一节');
+      clearPlaylistWatch();
+      advanceToNext(false, 'playlist-timeout');
+      return;
+    }
+    S.playlistPollTimer = setTimeout(() => waitForPlaylistButton(previous, startedAt), CONFIG.playlistPollMs);
+  }
+
+  /** 播完后先等站点上报,再观察同章节联播;确认没有后续视频才点章节下一节。 */
+  function scheduleAdvance(at) {
+    if (S.advanceScheduled || S.advanceDone || !ownsPlaylistTurn()) return;
+    const v = S.video;
+    if (!v) return;
+    S.advanceScheduled = true;
+    S.endedSnapshot = snapshotVideo(v);
+    S.playlistButtonTries = 0;
+
+    const waitMs = Math.max(CONFIG.guardWaitMs, CONFIG.playlistWaitMs);
+    S.state = 'GUARD_WAIT';
+    log(`已播完(${fmt(at)}),等待 ${waitMs}ms 确认是否还有同章节联播视频`);
+    renderPanel();
+    watchPlaylistContinuation(S.endedSnapshot);
+
     clearTimeout(S.guardTimer);
     S.guardTimer = setTimeout(() => {
       S.guardTimer = null;
-      advanceToNext(false);      // 正常播完的推进
-    }, CONFIG.guardWaitMs);
+      if (!S.enabled) return;
+      const previous = S.endedSnapshot;
+      if (!previous) return;
+
+      if (isPlaylistContinuation(S.video, previous)) {
+        acceptPlaylistContinuation(S.video, '观察期结束时已换源或进度归零');
+        return;
+      }
+      const another = findAnotherVideo(previous);
+      if (another) { acceptPlaylistContinuation(another, '观察期结束时发现新视频元素'); return; }
+
+      const nextFrame = findNextPlaylistFrame();
+      if (nextFrame) {
+        setPlaylistTurn('released');
+        if (playlistFrameStarted(nextFrame)) { handoffPlaylistFrame(nextFrame); return; }
+        S.state = 'ADVANCING';
+        log('发现同章节下一个视频 iframe,调用站点联播入口(不是章节下一节)');
+        renderPanel();
+        if (requestPlaylistNextVideo(nextFrame)) {
+          waitForPlaylistFrame(nextFrame, Date.now());
+          return;
+        }
+        log('站点联播入口不可用;保留当前章节,不点击章节下一节');
+        S.advanceDone = true;
+        S.state = 'WAITING_VIDEO';
+        renderPanel();
+        return;
+      }
+
+      try { clearInterval(S.playlistPollTimer); } catch { /* 忽略 */ }
+      S.playlistPollTimer = null;
+      const next = findPlaylistNextButton();
+      if (next && S.playlistButtonTries === 0) {
+        S.playlistButtonTries++;
+        S.state = 'ADVANCING';
+        log('点击播放器内"下一集"控件(不是章节下一节)');
+        renderPanel();
+        try { next.el.click(); } catch (e) { log('点击播放器内下一集失败: ' + (e && e.message)); }
+        waitForPlaylistButton(previous, Date.now());
+        return;
+      }
+
+      log('未检测到同章节后续视频,推进到下一节');
+      clearPlaylistWatch();
+      advanceToNext(false);
+    }, waitMs);
   }
 
   /** 推进到下一节。
@@ -1890,6 +2247,9 @@
    *    'completed' —— 视频已看完的节点(此时**确实有视频**,不能套用非视频的闸门);
    *    其他/省略    —— 正常播放结束后的推进。 */
   function advanceToNext(forced, reason) {
+    if (!ownsPlaylistTurn()) return;
+    /* 已确认要离开当前章节,取消尚未结束的联播观察,避免迟到的换源信号又拦回来。 */
+    clearPlaylistWatch();
     /* 非视频跳过必须在这里再复验一次 —— 这是最后一道防线。
      * 注意只对 'nonvideo' 生效:跳过"已看完"的节点时本来就存在视频元素,
      * 若一并否决,会把正常功能也一起关掉。 */
@@ -2551,6 +2911,9 @@
       prev.removeEventListener('ended', onEnded);
       prev.removeEventListener('playing', onPlaying);
       prev.removeEventListener('loadedmetadata', onMeta);
+      prev.removeEventListener('durationchange', onPlaylistMedia);
+      prev.removeEventListener('timeupdate', onPlaylistMedia);
+      prev.removeEventListener('seeking', onPlaylistMedia);
       prev.removeEventListener('pause', onPause);
     } catch { /* 元素已移除时忽略 */ }
   }
@@ -2585,6 +2948,8 @@
      * —— 实测反馈过"重新开启后不自动播放"这个 bug。 */
     if (v === S.video && S.boundToVideo === v) return;
     if (S.boundToVideo && S.boundToVideo !== v) unbind(S.boundToVideo);
+    /* 绑定新元素意味着进入了新的播放周期;旧的 ended/联播观察不能带过来。 */
+    clearPlaylistWatch();
 
     /* ===== 视频出现了,立刻撤销"跳过非视频节点"的全部安排 =====
      * 这是 v2.3 修复"每节都跳过"事故的落点之一:
@@ -2622,6 +2987,9 @@
     v.addEventListener('ended', onEnded);
     v.addEventListener('playing', onPlaying);
     v.addEventListener('loadedmetadata', onMeta);
+    v.addEventListener('durationchange', onPlaylistMedia);
+    v.addEventListener('timeupdate', onPlaylistMedia);
+    v.addEventListener('seeking', onPlaylistMedia);
     v.addEventListener('pause', onPause);
     S.boundToVideo = v;              // 记录"监听已挂上"
     attachUserIntentListeners();     // 用于区分"用户暂停"与"站点暂停"
@@ -2632,7 +3000,7 @@
     /* 跳过"已看完"的节点:在起播之前判断,避免白白重播一遍。
      * 注意时序 —— 绑定瞬间 duration 常常还是 NaN(源未加载),
      * 因此这里只做一次快速判断;拿不到结论时由看门狗持续复查。 */
-    if (CONFIG.skipCompleted) {
+    if (CONFIG.skipCompleted && ownsPlaylistTurn()) {
       const done = detectCompleted(v);
       if (done) {
         S.state = 'SKIPPED';
@@ -2645,11 +3013,18 @@
 
     startWatchdog();
 
+    if (!ownsPlaylistTurn()) {
+      S.state = 'WAITING_VIDEO';
+      renderPanel();
+      return;
+    }
+
     if (v.paused && !v.ended) {
       S.state = 'PLAYING';
       doPlay('自动起播');
     } else {
       S.state = 'PLAYING';
+      if (!v.ended) setPlaylistTurn('active');
     }
     renderPanel();
   }
@@ -2663,7 +3038,18 @@
     if (nearEnd || !Number.isFinite(dur)) scheduleAdvance(v.currentTime);
   }
 
+  /** 媒体状态变化是联播的最早信号;只在 ended 观察期内处理,正常播放零开销。 */
+  function onPlaylistMedia() {
+    if (!S.advanceScheduled || !S.endedSnapshot) return;
+    if (isPlaylistContinuation(S.video, S.endedSnapshot)) {
+      acceptPlaylistContinuation(S.video, '媒体事件报告已加载后续视频');
+    }
+  }
+
   function onPlaying() {
+    if (!ownsPlaylistTurn()) return;
+    setPlaylistTurn('active');
+    onPlaylistMedia();
     /* ===== 视频重新播起来了 → 解除"用户暂停"的持久标记 =====
      * 触发来源不区分:你自己点了播放器、站点自己起播、或者换了新视频 ——
      * 只要画面在动,就说明"暂停"这件事已经过去,自动化可以继续。
@@ -2705,6 +3091,7 @@
   }
 
   function onMeta() {
+    onPlaylistMedia();
     keepPitch(S.video);
     S.startAttempts = 0;         // 元数据就绪说明源已加载,重新给起播机会
     S.noSourceTicks = 0;
@@ -2766,7 +3153,7 @@
     if (!S.enabled) return false;                       // 已停用:绝不干预
     if (S.userPausedHold) return false;                 // 用户按的暂停 → 持久让路
     if (isUserPauseIntent(now)) return false;           // 归因窗口内也不抢
-    return true;
+    return ownsPlaylistTurn();
   }
 
   /** 置"用户暂停"持久标记。返回是否发生了变化(便于日志与测试)。 */
@@ -2853,6 +3240,7 @@
     log(`pause 事件 (ended=${v.ended}, hidden=${document.hidden})`);
     if (v.ended) { renderPanel(); return; }
     if (!S.enabled) return;              // 已停用:绝不干预用户的任何操作
+    if (!ownsPlaylistTurn()) return;
 
     /* ===== 页面在后台 → 由站点暂停引起,自动持续重试(v2.8)=====
      * v2.7 在这里的做法是"记一次说明就不管了,等回到前台再恢复" ——
@@ -3022,7 +3410,7 @@
   /** 执行一次后台恢复尝试。返回是否真的发起了 play()。 */
   function tryHiddenResume(why) {
     const now = Date.now();
-    if (!canTryHiddenResume(now)) return false;
+    if (!canTryHiddenResume(now) || !ownsPlaylistTurn()) return false;
     const v = S.video;
     const before = v.currentTime;
     S.hiddenLastTryAt = now;
@@ -3244,7 +3632,7 @@
     // ---- 信号 A(次要):播放器位置 ----
     // 仅在已确认"当前是哪一节课"的前提下启用,且要求进度极其接近末尾。
     const dur = v.duration;
-    if (Number.isFinite(dur) && dur > 10) {
+    if (playlistFrames().length < 2 && Number.isFinite(dur) && dur > 10) {
       const at = v.currentTime / dur;
       if (at >= CONFIG.skipMinPosition) {
         return { reason: `播放位置已在末尾 (${fmt(v.currentTime)}/${fmt(dur)}, ${Math.round(at * 100)}%)` };
@@ -3534,6 +3922,8 @@
        * 播放器 frame 里那几层子 frame 看不到 <video>,只能靠这个心跳知道
        * "当前节点是视频节点,不要去点下一节"。 */
       noteVideoBeat('看门狗');
+      if (!ownsPlaylistTurn()) return;
+      if (S.state === 'WAITING_VIDEO' && !el.paused && !el.ended) onPlaying();
 
       /* 跳过"已看完"的复查。
        * 时序原因:bind() 那一刻 duration 往往还是 NaN(真机实测),
@@ -4095,6 +4485,7 @@
   function stop() {
     try { clearInterval(S.watchdog); } catch { /* 忽略 */ }
     try { clearTimeout(S.guardTimer); } catch { /* 忽略 */ }
+    clearPlaylistWatch();
     /* 已排定但还没执行的"跳过非视频节点"也必须撤销 ——
      * 否则关闭开关后 800ms 它照样会把页面点走(与"停用后仍自动播放"同类的事故)。 */
     try { clearTimeout(S.skipTimer); } catch { /* 忽略 */ }
