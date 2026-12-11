@@ -82,6 +82,7 @@ function makeScope({ enabled = true, hold = false, pausedAt = 0, now = 0 } = {})
   const code = `
     const CONFIG = { userPauseAttribMs: ${ATTRIB} };
     ${extracted.isUserPauseIntent}
+    const ownsPlaylistTurn = () => true;
     ${extracted.canAutoResume}
     ${extracted.setUserPauseHold}
     ${extracted.clearUserPauseHold}
